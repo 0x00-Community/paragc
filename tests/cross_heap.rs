@@ -721,7 +721,7 @@ fn mailbox_delivers_in_order() {
         for i in mail {
             assert!(m.release(i));
         }
-        assert!(m.take_mail().is_empty());
+        assert_eq!(m.take_mail(), Vec::<u32>::new());
         values
     });
     assert_eq!(got, [0, 1, 2], "letters survive a collection and come out earliest first");
@@ -744,8 +744,10 @@ fn shrink_returns_empty_blocks_and_open_by_fd() {
     let collected = std::fs::metadata(&path).unwrap().blocks();
     b.shrink();
     let shrunk = std::fs::metadata(&path).unwrap().blocks();
-    assert!(collected <= full);
-    assert!(shrunk * 4 < full, "shrinking returned the empty blocks ({full} ⇒ {collected} ⇒ {shrunk} units of 512 bytes)");
+    // Count what shrinking gave back rather than what the file holds: something else reading this process's memory (/proc/<pid>/mem, as an agent on CI runners
+    // does) faults tmpfs pages of the mapping in, holes included, so the file can hold more than the heap ever touched
+    let list_units = 400_000 * (16 + size_of::<Node>() as u64) / 512;
+    assert!(collected.saturating_sub(shrunk) * 10 >= list_units * 9, "shrinking returned the empty blocks ({full} ⇒ {collected} ⇒ {shrunk} units of 512 bytes, the list took about {list_units})");
     let sig = a.scope(|m| m.sign(kept.get(m)));
     assert_eq!(b.scope(|m| m.resolve::<NodeB>(&sig).map(|n| n.value)), Some(99), "a mapping opened from the fd recognizes the signature");
     assert_eq!(sum(&a, &kept), triangle(100));

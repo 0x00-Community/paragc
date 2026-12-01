@@ -289,7 +289,7 @@ impl Core {
     /// Used for targets of weak references: release by count runs in the background, concurrently with mutators, and could not clear the weak references first.
     pub fn rc_stick(&self, parity: bool) {
         let parity = if parity { PARITY_BIT } else { 0 };
-        self.info.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |word| Some((word & !(RC_MASK | PARITY_BIT)) | parity | RC_MASK)).ok();
+        self.info.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| Some((word & !(RC_MASK | PARITY_BIT)) | parity | RC_MASK)).ok();
     }
 
     /// Already moved (not finalized and not counted live when sweeping).
