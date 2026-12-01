@@ -1,4 +1,4 @@
-# Comparison benchmarks of paragc against cppgc (V8 Oilpan) / gc-arena / gc (rust-gc) / dumpster.
+# Comparison benchmarks of paragc against cppgc (V8 Oilpan) / gc-arena / gc (rust-gc) / dumpster (Go and HotSpot are in go/ and hotspot/, outside cargo).
 # V8's prebuilt library is large, so this is a workspace of its own outside paragc's build. See run.sh for how to run them.
 [workspace]
 members = ["common", "paragc", "paragc-public", "cppgc", "gc-arena", "rust-gc", "dumpster"]

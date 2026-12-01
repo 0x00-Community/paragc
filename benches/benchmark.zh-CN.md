@@ -4,7 +4,7 @@
 
 paragc 与 [cppgc](https://chromium.googlesource.com/v8/v8/+/main/include/cppgc/)（V8 的 Oilpan，Blink 用的 C++ 垃圾回收器）、
 [gc-arena](https://crates.io/crates/gc-arena)、[gc](https://crates.io/crates/gc)（rust-gc）、[dumpster](https://crates.io/crates/dumpster)
-的对比，串行与并行。
+的对比，串行与并行；另外以托管运行时作参照：Go 运行时的 GC，以及 HotSpot 的 G1、Parallel、ZGC、Shenandoah。
 
 ## 环境
 
@@ -15,6 +15,8 @@ paragc 与 [cppgc](https://chromium.googlesource.com/v8/v8/+/main/include/cppgc/
 | paragc | 0.5.0（提交 `d44bad0`），私有堆与公开堆；公开堆文件在 `/dev/shm`。全部回收器在同一轮里量 |
 | cppgc | V8 15.2.124.1，经 rusty_v8（`v8` crate 152.2.0） |
 | 其他 | gc-arena 0.7.0、gc 0.5.1、dumpster 2.1.0 |
+| Go | PATH 上的 `go`（按 Go 1.25 写），默认 `GOGC=100` |
+| HotSpot | PATH 上的 `java`（JDK 21 及以上：分代 ZGC），默认堆大小 |
 | 方法 | 每个配置在新进程里跑 5 次取最快；1 分钟负载低于 2.5 才开始（开始 2.49、结束 2.61） |
 | CPU 一栏 | 计时区间内整个进程（全部线程）的 CPU 时间；CPU ÷ 墙钟 就是实际有几个线程在干活 |
 
@@ -23,10 +25,10 @@ paragc 与 [cppgc](https://chromium.googlesource.com/v8/v8/+/main/include/cppgc/
 | 名字 | 量什么 |
 | --- | --- |
 | `pause` | 2^20 − 1 个节点的活二叉树 + 同样大的一棵死树，然后**一次完整回收**。线程数 = 回收线程数 |
-| `pause-cm` / `pause-cs` / `pause-cms` | 只有 paragc：同样的堆，**只量 mutator 被停住的时间**。`cm`：先并发标记（不计时），再量收尾回收；`cs`：标记在停顿里，清扫并发（不计时）；`cms`：两者都并发 |
+| `pause-cm` / `pause-cs` / `pause-cms` | 同样的堆，**只量 mutator 被停住的时间**。`cm`：先并发标记（不计时），再量收尾回收；`cs`：标记在停顿里，清扫并发（不计时）；`cms`：两者都并发。paragc 三种都有；Go、G1、ZGC、Shenandoah 有 `pause-cms`：一次并发回收周期，把其中各次 stop-the-world 停顿加起来（Go 用 `MemStats.PauseNs`，HotSpot 用 JFR 的 `jdk.GCPhasePause`） |
 | `gcbench` | Boehm 的 GCBench：先造一棵 18 层的拉伸树、一棵 16 层的长寿树，再对 4、6、…、16 层各造足够多的临时树（每档分配量是拉伸树的两倍）。各库按自己的节奏回收。总耗时 |
 | `alloc-mt` | 总共 2048 棵 10 层的临时树，分给 N 个线程同时分配（分 16 轮），旁边一棵长寿树。只比允许多个 mutator 线程的库。总耗时 |
-| `frag` | 碎片：四种大小（数据 24 / 240 / 1600 / 12000 字节，占分配次数 70 / 20 / 8 / 2 %）的对象，每轮 40 万个，按大小以 1/7、1/5、1/3、1/2 的比例随机覆盖持有者里的槽（被覆盖的成为垃圾 ⇒ 寿命随机、存活对象散在各处），30 轮，存活约 80 MB。量总耗时、最后一次完整回收后的 RSS 与每轮之后的峰值 RSS（都扣掉开始时的）。只有 paragc 与 cppgc |
+| `frag` | 碎片：四种大小（数据 24 / 240 / 1600 / 12000 字节，占分配次数 70 / 20 / 8 / 2 %）的对象，每轮 40 万个，按大小以 1/7、1/5、1/3、1/2 的比例随机覆盖持有者里的槽（被覆盖的成为垃圾 ⇒ 寿命随机、存活对象散在各处），30 轮，存活约 80 MB。量总耗时、最后一次完整回收后的 RSS 与每轮之后的峰值 RSS（都扣掉开始时的；读 `/proc/self/statm`，Linux 以外是 0）。paragc、cppgc、Go 与 HotSpot |
 
 各库的节点形状一样：两个孩子指针 + 一个 `u64`。每段计时之后都检查活树的节点数恰好是 2^层数 − 1。
 
@@ -42,6 +44,8 @@ paragc 与 [cppgc](https://chromium.googlesource.com/v8/v8/+/main/include/cppgc/
 | **gc-arena** | `Arena`，`finish_cycle` | – | 每棵树后 `collect_debt` |
 | **gc**（rust-gc） | 线程局部堆，`force_collect` | – | 自动 |
 | **dumpster** | `unsync`；`pause` 量的是扔掉死树 + `collect` | `sync`，只在 `alloc-mt` | 自动 |
+| **Go** | `GOMAXPROCS=1`；`pause` 量 `runtime.GC()`（并发标记、两次短暂停顿，返回前清扫完） | `GOMAXPROCS=n`（后台标记占 25 % 的 P，外加 assist）；`alloc-mt` 起 n 个 goroutine | 运行时的 pacer（`GOGC`） |
+| **HotSpot**（`hotspot-g1` / `-parallel` / `-zgc` / `-shenandoah`） | `-XX:ParallelGCThreads=1 -XX:ConcGCThreads=1`；`pause` 量 `System.gc()`：G1 与 Parallel 是暂停式并行完整回收，ZGC 与 Shenandoah 是一次（等它做完的）并发周期；G1 的 `pause-cms` 加 `-XX:+ExplicitGCInvokesConcurrent` | 两者都设为 n；`alloc-mt` 起 n 个 Java 线程 | 回收器自己调度（年轻代回收，堆大小由 HotSpot 按物理内存定） |
 
 ## 结果
 
@@ -99,6 +103,16 @@ cppgc、gc-arena、rust-gc 一个堆只能一个线程用，这一项没有它�
 paragc 0.4.2 在同一负载上回收后 RSS 约 935 MB、峰值约 940 MB：块与大对象找 glibc 要，释放了不还给系统；
 年轻回收原地晋升，散落的存活对象各占一行；中对象丢掉空洞剩下的部分；疏散每次最多 1024 块。0.5.0 的做法见下面「怎么读」。
 
+### Go 与 HotSpot
+
+还没在上面那台机器上量；`./run.sh go hotspot-g1 hotspot-parallel hotspot-zgc hotspot-shenandoah` 会输出它们在各表里的行。读的时候注意：
+
+- **计时区间包含 JIT**：HotSpot 在计时区间里编译 `tree`，这本身就是用 HotSpot 的代价。进程启动不计时（所有库都一样）。
+- **gcbench 与 alloc-mt 主要量的是往大年轻代里 bump 分配**：默认 HotSpot 初始堆是物理内存的 1/64，只疏散存活对象，所以垃圾树几乎不花回收成本；
+  `JAVA_OPTS="-Xmn4m"`（4 MB 年轻代）能让 gcbench 回收约 30 次，接近 Go 的 34 次。Go 在堆长到存活量两倍时回收，和 paragc 的触发规则一样。
+- **`pause-cms` 只是 stop-the-world 时间**：CPU 一栏 Go 是运行时自己的估算（停顿 × GOMAXPROCS），HotSpot 不量（显示 –）；并发标记的工作不在计时里，和 paragc 一样。
+- **JVM 的 RSS 包含它自己的堆保留策略**：HotSpot 回收后除非决定缩堆，否则不归还已提交的堆，所以「回收后 RSS」主要反映堆大小策略，而不是碎片。
+
 ## 怎么读
 
 - **吞吐：年轻回收 + 引用计数**：单线程 GCBench 50.3 ms，dumpster、gc-arena、cppgc 是 98–121 ms——`collect_if_needed` 平时做年轻回收，
@@ -130,6 +144,9 @@ RUSTY_V8_ARCHIVE=/path/to/librusty_v8.a ./run.sh                 # 全部
 REPS=10 THREADS=8 ./run.sh paragc                               # 多跑几次、换「全部核」那一档
 ./target/release/bench-paragc pause-cms 16                      # 单个配置
 V8_FLAGS="--trace-gc" CPPGC_HEAP=detached ./target/release/bench-cppgc gcbench 4
+./run.sh go hotspot-g1 hotspot-zgc                              # Go 与 HotSpot：PATH 上要有 go 与 java（JDK 21+）
+HOTSPOT_GC=zgc JAVA_OPTS="-Xlog:gc" ./target/release/bench-hotspot pause-cms 4
+GODEBUG=gctrace=1 ./target/release/bench-go gcbench 4
 ```
 
 `run.sh` 打印的就是上面的 Markdown 表。请在空闲的机器上跑：别的进程会和回收线程抢 CPU，并行的数字最先变差。
