@@ -721,7 +721,7 @@ fn mailbox_delivers_in_order() {
         for i in mail {
             assert!(m.release(i));
         }
-        assert!(m.take_mail().is_empty());
+        assert_eq!(m.take_mail(), Vec::<u32>::new());
         values
     });
     assert_eq!(got, [0, 1, 2], "letters survive a collection and come out earliest first");
