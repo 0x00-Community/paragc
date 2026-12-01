@@ -26,4 +26,12 @@ How to read them:
 The run: Intel Core Ultra 7 356H, 16 cores, Linux 7.0, Rust 1.98.1; 1-minute load average 2.0 at the start and 1.6 at
 the end, with a 6-core virtual machine running beside it, so single numbers move by a few percent between runs.
 
-The comparison benchmarks depend on large libraries such as V8, so `benches/` is a workspace of its own.
+Managed runtimes as reference points: `benches/go` (Go's runtime GC, threads = `GOMAXPROCS`) and `benches/hotspot`
+(HotSpot's G1, Parallel, ZGC and Shenandoah, threads = `ParallelGCThreads` = `ConcGCThreads`) run the same workloads,
+including `pause-cms` as the sum of the stop-the-world pauses of one concurrent cycle. They have not been measured on the
+machine above yet; `benches/run.sh go hotspot-g1 hotspot-parallel hotspot-zgc hotspot-shenandoah` produces their rows,
+and [`benches/benchmark.md`](https://github.com/0x00-Community/paragc/blob/main/benches/benchmark.md#go-and-hotspot)
+lists what to keep in mind reading them (the JIT inside the timed region, HotSpot's large default young generation).
+
+The comparison benchmarks depend on large libraries such as V8, so `benches/` is a workspace of its own; the Go and
+HotSpot benchmarks are built by `go` and `javac`, outside cargo.
