@@ -106,3 +106,17 @@ fn a_charge_outlives_its_heap_and_knows_its_heap() {
     assert_eq!(charge.bytes(), MIB);
     drop(charge);
 }
+
+#[test]
+fn bytes_taken_since_the_last_collection_bound_the_new_garbage() {
+    Heap::new(THREADS, |mut heap| {
+        heap.collect();
+        heap.scope(|s| {
+            assert!(s.taken_since_collection() < MIB, "little is taken right after a collection: {}", s.taken_since_collection());
+            _ = buffer(s, 7 * MIB);
+            assert!(s.taken_since_collection() >= 7 * MIB, "a charge counts as taken: {}", s.taken_since_collection());
+        });
+        heap.collect();
+        assert!(heap.scope(|s| s.taken_since_collection()) < MIB, "a collection starts the count again");
+    });
+}

@@ -795,7 +795,9 @@ impl<'heap> Heap<'heap> {
     }
 
     /// What the collection threshold is compared with: bytes taken in blocks and large objects plus bytes charged outside the heap since the last collection.
-    fn taken_since_collection(&self) -> usize {
+    /// It bounds what became garbage among the newly made objects, so a runtime that finds [`Heap::used`] over its limit can tell whether a collection may
+    /// bring it back under.
+    pub fn taken_since_collection(&self) -> usize {
         self.allocated.load(Ordering::Relaxed) + self.external_allocated.load(Ordering::Relaxed)
     }
 
@@ -1597,6 +1599,11 @@ impl<'heap> Scope<'heap, '_> {
     /// [`Heap::is_charged`] from inside a scope.
     pub fn is_charged(&self, charge: &ExternalCharge) -> bool {
         self.heap().is_charged(charge)
+    }
+
+    /// [`Heap::taken_since_collection`] from inside a scope.
+    pub fn taken_since_collection(&self) -> usize {
+        self.heap().taken_since_collection()
     }
 
     /// [`Heap::set_collect_threshold`] from inside a scope.

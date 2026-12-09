@@ -93,6 +93,11 @@ finalizing the object gives the bytes back with it. A charge refers only to the 
 a collector thread or after the heap is gone. `Heap::is_charged` tells whether a charge counts against this heap, for
 memory that moves between heaps.
 
+A runtime that must refuse an allocation over its limit (a JavaScript `RangeError`) cannot always collect on the spot.
+`Heap::taken_since_collection` (also on `Scope`) is what the collection threshold is compared with: the bytes taken in
+blocks and large objects plus the bytes charged since the last collection. It bounds the garbage among newly made
+objects, so the runtime can tell whether the collection it is waiting for may bring `used` back under the limit.
+
 ## The collection threshold
 
 `Heap::set_collect_threshold(Some(bytes))` says when a collection is due: once `bytes` were newly taken since the last
