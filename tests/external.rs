@@ -122,6 +122,18 @@ fn bytes_taken_since_the_last_collection_bound_the_new_garbage() {
 }
 
 #[test]
+fn a_scope_sees_the_charged_bytes() {
+    Heap::new(THREADS, |mut heap| {
+        heap.scope(|s| {
+            let charge = s.charge_external(3 * MIB);
+            assert_eq!(s.external(), 3 * MIB);
+            drop(charge);
+            assert_eq!(s.external(), 0);
+        });
+    });
+}
+
+#[test]
 fn a_charge_grows_by_merging_and_shrinks_by_releasing() {
     Heap::new(THREADS, |mut heap| {
         let mut charge = heap.scope(|s| s.charge_external(4 * MIB));

@@ -1603,6 +1603,11 @@ impl<'heap> Scope<'heap, '_> {
         self.heap().used()
     }
 
+    /// [`Heap::external`] from inside a scope.
+    pub fn external(&self) -> usize {
+        self.heap().external()
+    }
+
     /// [`Heap::request_collect`] from inside a scope.
     pub fn request_collect(&self) -> bool {
         self.heap().request_collect()
