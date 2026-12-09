@@ -89,14 +89,17 @@ pub const WARM_CYCLES: usize = 4;
 /// Overflow allocation looks at most at this many available blocks (for a hole that fits a medium object) before opening a new block
 pub const OVERFLOW_TRIES: usize = 8;
 
-/// Layout of `info` in the header: the low [`SIZE_BITS`] bits are the granule count, the next [`RC_BITS`] the reference count, then one bit of count parity, and the top bit marks a large object
+/// Layout of `info` in the header: the low [`SIZE_BITS`] bits are the size (in granules for objects in blocks, in lines for large objects), the next [`RC_BITS`] the reference count,
+/// then one bit of count parity, and the top bit marks a large object
 const SIZE_BITS: u32 = 24;
 const SIZE_MASK: u32 = (1 << SIZE_BITS) - 1;
 const RC_BITS: u32 = 6;
 const RC_SHIFT: u32 = SIZE_BITS;
-/// The largest object in bytes (header, value and tail): the header's size field holds at most this many granules. Larger requests are refused before
-/// anything is taken ([`crate::AllocError::TooLarge`]).
-pub const MAX_OBJECT: usize = SIZE_MASK as usize * GRANULE;
+/// The largest object in bytes (header, value and tail): a large object's size field counts lines, so it holds just under 4 GiB. Larger requests are refused
+/// before anything is taken ([`crate::AllocError::TooLarge`]).
+pub const MAX_OBJECT: usize = SIZE_MASK as usize * LINE;
+/// A large object's size is a whole number of lines (allocation rounds it up), so its header can count lines; objects in blocks are at most [`LARGE`] and count granules
+const _: () = assert!(LARGE <= SIZE_MASK as usize * GRANULE && MAX_OBJECT.is_multiple_of(LINE));
 /// Reference count ceiling: once reached the count sticks (no more increments or decrements) and is left to tracing
 const RC_MAX: u32 = (1 << RC_BITS) - 1;
 const RC_MASK: u32 = RC_MAX << RC_SHIFT;
@@ -116,7 +119,7 @@ pub const MAX_EPOCH: u32 = BUSY - 1;
 pub struct Core {
     /// The epoch of the last mark, or BUSY / FORWARDED
     mark: AtomicU32,
-    /// Granule count (including the header), reference count, count parity, large-object bit (see [`SIZE_BITS`] and the rest)
+    /// Size (including the header: granules, or lines for a large object), reference count, count parity, large-object bit (see [`SIZE_BITS`] and the rest)
     info: AtomicU32,
 }
 
@@ -217,16 +220,27 @@ impl Header {
 }
 
 impl Core {
-    /// `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory).
+    /// `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory), and for a large object a whole number of lines ([`Core::large_bytes`]).
     pub fn new(bytes: usize, large: bool, mark: u32) -> Self {
-        debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(GRANULE), "allocation checks the size first");
-        #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK granules")]
-        let granules = (bytes / GRANULE) as u32;
-        Self { mark: AtomicU32::new(mark), info: AtomicU32::new(granules | if large { LARGE_BIT } else { 0 }) }
+        let unit = Self::unit(large);
+        debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(unit) && (large || bytes <= LARGE), "allocation checks and rounds the size first");
+        #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK units")]
+        let units = (bytes / unit) as u32;
+        Self { mark: AtomicU32::new(mark), info: AtomicU32::new(units | if large { LARGE_BIT } else { 0 }) }
+    }
+
+    /// The size a large object of `bytes` bytes takes: whole lines, the unit its header counts in.
+    pub fn large_bytes(bytes: usize) -> usize {
+        bytes.next_multiple_of(LINE)
+    }
+
+    fn unit(large: bool) -> usize {
+        if large { LINE } else { GRANULE }
     }
 
     pub fn bytes(&self) -> usize {
-        (self.info.load(Ordering::Relaxed) & SIZE_MASK) as usize * GRANULE
+        let info = self.info.load(Ordering::Relaxed);
+        (info & SIZE_MASK) as usize * Self::unit(info & LARGE_BIT != 0)
     }
 
     pub fn is_large(&self) -> bool {
@@ -866,7 +880,7 @@ impl Drop for Pages {
 
 /// Superblock magic: recognizes a paragc public heap with a matching layout version
 #[cfg(crossheap)]
-pub const MAGIC: u64 = u64::from_le_bytes(*b"paragcP5");
+pub const MAGIC: u64 = u64::from_le_bytes(*b"paragcP6");
 /// Page size: public heap parts are page aligned and the file grows by pages; the private heap gives free lines back by whole pages
 #[cfg(target_os = "linux")]
 pub const PAGE: usize = 4096;

@@ -2,7 +2,7 @@
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use paragc::{AllocError, Heap, Trace, Tracer};
+use paragc::{AllocError, Heap, Trace, Tracer, brand};
 
 const THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const MIB: usize = 1 << 20;
@@ -14,6 +14,8 @@ unsafe impl Trace for Text {
     const NO_EDGES: bool = true;
     fn trace(&self, _: &mut Tracer<'_>) {}
 }
+
+brand!(TextB = for<'heap, 'scope> Text);
 
 #[test]
 fn the_infallible_tail_panics_before_taking_anything() {
@@ -63,5 +65,34 @@ fn a_large_tail_below_the_largest_object_is_allocated_and_freed() {
         heap.collect();
         heap.collect();
         assert_eq!(heap.used(), used, "the dead large object is given back");
+    });
+}
+
+#[test]
+fn objects_past_128_mib_are_large_objects_of_their_own() {
+    Heap::new(THREADS, |mut heap| {
+        let used = heap.used();
+        let tail = 200 * MIB + 3;
+        let kept = heap.scope(|s| {
+            let gc = s.try_alloc_tail(Text(tail), tail, |t| {
+                t[0].write(1);
+                t[tail - 1].write(9);
+            });
+            let gc = gc.expect("200 MiB is below the largest object");
+            s.global::<TextB>(gc)
+        });
+        let held = heap.used() - used;
+        assert!((tail..tail + 4096).contains(&held), "the heap holds the object once, rounded at most to a line: {held}");
+        heap.collect();
+        heap.scope(|s| {
+            let gc = s.scope_in(&kept);
+            // SAFETY: the tail follows the value and its ends were written
+            let ends = unsafe { (*gc.as_ptr().add(1).cast::<u8>(), *gc.as_ptr().add(1).cast::<u8>().add(tail - 1)) };
+            assert_eq!(ends, (1, 9), "the object survived a collection whole");
+        });
+        drop(kept);
+        heap.collect();
+        heap.collect();
+        assert_eq!(heap.used(), used, "the dead object is given back");
     });
 }

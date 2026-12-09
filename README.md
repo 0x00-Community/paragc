@@ -150,7 +150,7 @@ Work-stealing deques and backoff come from [crossbeam](https://github.com/crossb
   taken in the same `scope`, back into a `ScopeLocal` (for example out of a NaN-boxed value). Raw addresses stored inside heap
   objects are invisible to the collector: the type's `Trace` must rebuild them with `from_raw`, report them through
   `Tracer::edge`, and in `relocate` pass them to `Tracer::relocate` and write the new address back.
-- A `Slot` / `WordSlot` is two words (the value and the value last counted). A `WordSlot` word with a pointer tag must point at a live object of the same heap. A single object's data is at most 128 MiB.
+- A `Slot` / `WordSlot` is two words (the value and the value last counted). A `WordSlot` word with a pointer tag must point at a live object of the same heap. A single object is at most `MAX_OBJECT` bytes (just under 4 GiB, header included); `try_alloc_tail` refuses larger requests with an error.
 - Objects can move during a stop-the-world collection. A `ScopeLocal` is only valid inside one `scope`, so this is invisible,
   but `ScopeLocal::as_ptr` may differ from one `scope` to the next. Hand-written `Trace` impls with edges must also implement
   `relocate` (the derive does it).

@@ -49,11 +49,12 @@ A private object starts with a 24-byte `Header`:
 | Field | Bits | Meaning |
 | --- | --- | --- |
 | mark | 32 | epoch of the last collection that marked it; `FORWARDED` / `BUSY` bits during evacuation |
-| info | 32 | size in granules (24 bits), reference count (6 bits), parity bit, large bit |
+| info | 32 | size (24 bits: granules, or lines for a large object), reference count (6 bits), parity bit, large bit |
 | visit | 64 | `unsafe fn(*mut u8, &mut Tracer)` for the type: traces or relocates its edges |
 | drop | 64 | `Option<unsafe fn(*mut u8)>`, the destructor; after a move it holds the forwarding address |
 
 The first two words (`Core`) are shared with cross-heap objects, whose 16-byte `PHeader` has a type number and a birth
 stamp instead of function pointers. Blocks, lines, sweeping and marking therefore use the same code for both heaps.
 
-A single object's data can be at most 128 MiB (24 bits of granules).
+An object in a block counts its size in granules. A large object is rounded up to whole lines and counts lines, so a
+single object can be at most `MAX_OBJECT` bytes (24 bits of lines: just under 4 GiB, header included).

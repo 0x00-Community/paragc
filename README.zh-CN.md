@@ -133,7 +133,7 @@ heap.collect();
 - `ScopeLocal<'heap, 'scope, T>` 是 `#[repr(transparent)]` 的 `NonNull<T>`。`ScopeLocal::from_raw` 把同一次 `scope` 里 `ScopeLocal::as_ptr` 得到的数据指针变回 `ScopeLocal`
   （比如从 NaN-boxing 的值里解出来）。存进堆对象里的裸地址回收器看不见：类型的 `Trace` 要用 `from_raw` 把它变回来报给
   `Tracer::edge`，并在 `relocate` 里交给 `Tracer::relocate`、把新地址写回去。
-- `Slot` / `WordSlot` 占两个字（值与上次计入的值）。`WordSlot` 里带指针标签的字必须指着同一个堆里活着的对象。单个对象的数据至多 128 MiB。
+- `Slot` / `WordSlot` 占两个字（值与上次计入的值）。`WordSlot` 里带指针标签的字必须指着同一个堆里活着的对象。单个对象至多 `MAX_OBJECT` 字节（含头，略小于 4 GiB）；`try_alloc_tail` 对更大的请求返回错误。
 - 暂停式回收会搬对象。`ScopeLocal` 只在一次 `scope` 里有效，所以察觉不到，但 `ScopeLocal::as_ptr` 两次 `scope` 之间可能不同。
   手写有边的 `Trace` 还要实现 `relocate`（derive 会生成）。
 - 不要在同一个堆的 `scope` 里调用 `mark_concurrently`：它会一直等自己走空。

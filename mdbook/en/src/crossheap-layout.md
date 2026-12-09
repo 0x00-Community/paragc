@@ -31,7 +31,7 @@ offset 0      superblock (one page): identity, owner, counters, stack heads, the
               blocks (32 KiB each, handed out from a cursor)
 ```
 
-The superblock holds a magic number (`paragcP5`), the owner, a random incarnation, the `persist` and `dead` flags, the
+The superblock holds a magic number (`paragcP6`), the owner, a random incarnation, the `persist` and `dead` flags, the
 mailbox head, the mail count, the `owner_only` flag, and how far each part has been extended.
 
 ## Starting empty, growing on use

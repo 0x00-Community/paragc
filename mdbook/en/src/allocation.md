@@ -27,7 +27,8 @@ An object above `LARGE` (16 KiB) is allocated on its own:
 - up to 64 KiB, from runs of blocks;
 - from 64 KiB, with its own `mmap`.
 
-Large objects are never moved. Sweeping frees them whole.
+Large objects are never moved. Sweeping frees them whole. Their size is rounded up to whole lines (256 bytes), which
+the header counts, so one object can be just under 4 GiB (`MAX_OBJECT`).
 
 ## Black allocation
 

@@ -6,7 +6,7 @@ cross-heaps.
 ## The private heap
 
 - **No stack scanning.** Every object that must survive a collection is reachable from a `ScopeGlobal`, `Far` or entry.
-- **128 MiB per object.** The header stores the size in 24 bits of granules.
+- **Just under 4 GiB per object.** The header stores the size in 24 bits, counting lines for a large object.
 - **`Slot` is two words**: the value and the value last counted for reference counting.
 - **Concurrent young collections do not exist.** A young collection is a pause, short as it is.
 - **Address-indexed structures** must stay young while they point at young objects (see [Young collections](young.md)).

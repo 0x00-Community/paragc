@@ -41,8 +41,9 @@ use crate::handle::{Tag, ScopeLocalInternal, HandleInternal, Invariant, NO_HOLDE
 #[cfg(crossheap)]
 use crate::handle::{EdgeMap, CrossHeapGlobal, CrossHeapBrand, CrossHeapLocal, CrossHeapLocalInternal, CrossHeapGlobalInternal, STAMP_MASK, Shared, Signature, WeakWord};
 use crate::layout::{BLOCK, Block, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, LINE, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, GRANULE, GROWTH, HEADER, Header, LARGE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, FRAG_NUM, FRAG_DEN, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
+use crate::layout::Core;
 #[cfg(crossheap)]
-use crate::layout::{Core, State};
+use crate::layout::State;
 #[cfg(crossheap)]
 use crate::layout::{ATTACH_CAP, ATTACH_OFF, Attachment, BlockState, Entry, Kind, MAP_CAP, PAGE, PHEADER, PHeader, Segment, Super, TYPE_CAP, TypeEntry, WindowLayout};
 use crate::mark::Marking;
@@ -1672,6 +1673,7 @@ impl<'heap> Scope<'heap, '_> {
         const { assert!(align_of::<T>() <= GRANULE, "object data alignment must not exceed 8 bytes") };
         let bytes = AllocError::checked(HEADER + size_of::<T>(), tail)?;
         let large = bytes > LARGE;
+        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
         let (p, run) = if large {
             let p = Large::alloc(bytes).ok_or(AllocError::OutOfMemory { bytes })?;
             (p.as_ptr(), Some(p.cast::<Header>()))
@@ -2972,6 +2974,7 @@ impl<'h> Promoter<'h> {
         let data = unsafe { &*from }.bytes() - HEADER;
         let bytes = (PHEADER + data).next_multiple_of(GRANULE);
         let large = bytes > LARGE;
+        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
         let (p, run) = if large {
             let (p, first, n) = self.heap.alloc_large(bytes);
             (p, Some((first, n)))
@@ -3090,6 +3093,7 @@ impl<'xheap> CrossHeapScope<'xheap, '_> {
         let bytes = (PHEADER + size_of::<T>()).next_multiple_of(GRANULE);
         let ty = self.heap.type_of::<T>(self.tlab);
         let large = bytes > LARGE;
+        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
         let (p, run) = if large {
             let (p, first, n) = self.heap.alloc_large(bytes);
             (p, Some((first, n)))
