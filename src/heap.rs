@@ -212,6 +212,23 @@ impl ExternalCharge {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Take `other` into this charge, for memory that grew: both must be charged to the same heap.
+    ///
+    /// # Panics
+    ///
+    /// If `other` is charged to another heap.
+    pub fn merge(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.counter, &other.counter), "charges of two heaps cannot be merged");
+        self.bytes += core::mem::take(&mut other.bytes);
+    }
+
+    /// Give back `bytes` of this charge now (all of it at most), for memory that shrank.
+    pub fn release(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        self.counter.fetch_sub(bytes, Ordering::Relaxed);
+        self.bytes -= bytes;
+    }
 }
 
 impl Drop for ExternalCharge {

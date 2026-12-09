@@ -120,3 +120,26 @@ fn bytes_taken_since_the_last_collection_bound_the_new_garbage() {
         assert!(heap.scope(|s| s.taken_since_collection()) < MIB, "a collection starts the count again");
     });
 }
+
+#[test]
+fn a_charge_grows_by_merging_and_shrinks_by_releasing() {
+    Heap::new(THREADS, |mut heap| {
+        let mut charge = heap.scope(|s| s.charge_external(4 * MIB));
+        let more = heap.scope(|s| s.charge_external(2 * MIB));
+        charge.merge(more);
+        assert_eq!((charge.bytes(), heap.external()), (6 * MIB, 6 * MIB));
+        charge.release(5 * MIB);
+        assert_eq!((charge.bytes(), heap.external()), (MIB, MIB));
+        charge.release(9 * MIB);
+        assert_eq!((charge.bytes(), heap.external()), (0, 0));
+        drop(charge);
+        assert_eq!(heap.external(), 0);
+    });
+}
+
+#[test]
+#[should_panic(expected = "charges of two heaps cannot be merged")]
+fn charges_of_two_heaps_do_not_merge() {
+    let other = Heap::new(THREADS, |mut heap| heap.scope(|s| s.charge_external(MIB)));
+    Heap::new(THREADS, |mut heap| heap.scope(|s| s.charge_external(MIB).merge(other)));
+}

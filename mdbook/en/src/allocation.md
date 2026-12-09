@@ -90,7 +90,8 @@ made now:
 
 The returned `ExternalCharge` gives the bytes back when dropped. Keep it with the memory, inside the object, so that
 finalizing the object gives the bytes back with it. A charge refers only to the heap's counter, so it may be dropped on
-a collector thread or after the heap is gone. `Heap::is_charged` tells whether a charge counts against this heap, for
+a collector thread or after the heap is gone. For memory that grows or shrinks, `ExternalCharge::merge` takes a new
+charge of the same heap into it and `ExternalCharge::release` gives part of it back. `Heap::is_charged` tells whether a charge counts against this heap, for
 memory that moves between heaps.
 
 A runtime that must refuse an allocation over its limit (a JavaScript `RangeError`) cannot always collect on the spot.
