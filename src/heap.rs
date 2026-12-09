@@ -40,7 +40,7 @@ use crate::Handle;
 use crate::handle::{Tag, ScopeLocalInternal, HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable};
 #[cfg(crossheap)]
 use crate::handle::{EdgeMap, CrossHeapGlobal, CrossHeapBrand, CrossHeapLocal, CrossHeapLocalInternal, CrossHeapGlobalInternal, STAMP_MASK, Shared, Signature, WeakWord};
-use crate::layout::{BLOCK, Block, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, LINE, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, GRANULE, GROWTH, HEADER, Header, LARGE, MAX_EPOCH, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, FRAG_NUM, FRAG_DEN, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
+use crate::layout::{BLOCK, Block, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, LINE, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, GRANULE, GROWTH, HEADER, Header, LARGE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, FRAG_NUM, FRAG_DEN, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
 #[cfg(crossheap)]
 use crate::layout::{Core, State};
 #[cfg(crossheap)]
@@ -191,6 +191,37 @@ const NO_LIMIT: usize = usize::MAX;
 
 /// [`Heap::set_collect_threshold`] unset: the growth policy of [`Heap::collect_if_needed`] decides.
 const AUTO_THRESHOLD: usize = usize::MAX;
+
+/// Why a `try_` allocation ([`Scope::try_alloc_tail`] and the others) was refused. Nothing was taken, registered or counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocError {
+    /// The object (header, value and tail) would be larger than [`MAX_OBJECT`] bytes; `bytes` is `usize::MAX` when the size does not even fit a word
+    TooLarge { bytes: usize },
+    /// The system had no memory for a large object of `bytes` bytes
+    OutOfMemory { bytes: usize },
+}
+
+impl AllocError {
+    /// The granule-aligned size of an object of `fixed` bytes (header and value) with a `tail`, or [`AllocError::TooLarge`].
+    fn checked(fixed: usize, tail: usize) -> Result<usize, Self> {
+        match fixed.checked_add(tail).and_then(|b| b.checked_next_multiple_of(GRANULE)) {
+            Some(bytes) if bytes <= MAX_OBJECT => Ok(bytes),
+            Some(bytes) => Err(Self::TooLarge { bytes }),
+            None => Err(Self::TooLarge { bytes: usize::MAX }),
+        }
+    }
+}
+
+impl core::fmt::Display for AllocError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooLarge { bytes } => write!(f, "object too large: {bytes} bytes (at most {MAX_OBJECT} per object)"),
+            Self::OutOfMemory { bytes } => write!(f, "out of memory for a large object of {bytes} bytes"),
+        }
+    }
+}
+
+impl core::error::Error for AllocError {}
 
 /// Heap statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -729,15 +760,14 @@ impl<'heap> Heap<'heap> {
         self.sweeper.finish(pool, self, self.parallel_drop.load(Ordering::Relaxed));
     }
 
-    fn alloc_large(&self, bytes: usize) -> *mut u8 {
-        // SAFETY: Large::alloc never returns null (failure goes to handle_alloc_error)
-        let p = unsafe { NonNull::new_unchecked(Large::alloc(bytes)) };
-        self.large.push(Large(p.cast()));
+    /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
+    /// so it must never see one whose header was not written.
+    fn publish_large(&self, p: NonNull<Header>, bytes: usize) {
+        self.large.push(Large(p));
         self.allocated.fetch_add(bytes, Ordering::Relaxed);
         self.large_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.check_limit();
         self.check_collect();
-        p.as_ptr()
     }
 
     pub fn stats(&self) -> Stats {
@@ -1605,11 +1635,49 @@ impl<'heap> Scope<'heap, '_> {
         self.alloc_with(value, Header::new_shared::<T>, tail, fill)
     }
 
+    /// As [`Scope::alloc_tail`], but a request too large for one object ([`MAX_OBJECT`] bytes with header and value) or a large object the system has no memory for
+    /// is refused with an error. Nothing is taken, registered or counted then, and `value` is dropped.
+    pub fn try_alloc_tail<'s, T: Trace + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<ScopeLocal<'heap, 's, T>, AllocError> {
+        self.try_alloc_with(value, Header::new::<T>, tail, fill)
+    }
+
+    /// As [`Scope::alloc_handle_tail`], refusing as [`Scope::try_alloc_tail`] does.
+    pub fn try_alloc_handle_tail<'s, T: Trace + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<Handle<'heap, 's, T>, AllocError> {
+        self.try_alloc_tail(value, tail, fill).map(|gc| self.handle_for(gc))
+    }
+
+    /// As [`Scope::alloc_shared_tail`], refusing as [`Scope::try_alloc_tail`] does.
+    #[cfg(crossheap)]
+    pub fn try_alloc_shared_tail<'s, T: Trace + Shared + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<ScopeLocal<'heap, 's, T>, AllocError> {
+        self.try_alloc_with(value, Header::new_shared::<T>, tail, fill)
+    }
+
+    /// As [`Scope::alloc_shared_handle_tail`], refusing as [`Scope::try_alloc_tail`] does.
+    #[cfg(crossheap)]
+    pub fn try_alloc_shared_handle_tail<'s, T: Trace + Shared + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<Handle<'heap, 's, T>, AllocError> {
+        self.try_alloc_shared_tail(value, tail, fill).map(|gc| self.shared_handle_for(gc))
+    }
+
+    /// The infallible allocations: a request too large for one object panics before anything is taken; a large object the system has no memory for
+    /// goes to the allocation error handler, as any Rust allocation does.
     fn alloc_with<'s, T: Trace + 's>(&'s self, value: T, header: fn(usize, bool, u32) -> Header, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> ScopeLocal<'heap, 's, T> {
+        match self.try_alloc_with(value, header, tail, fill) {
+            Ok(gc) => gc,
+            Err(AllocError::OutOfMemory { bytes }) => std::alloc::handle_alloc_error(Large::layout(bytes)),
+            Err(e @ AllocError::TooLarge { .. }) => panic!("{e}"),
+        }
+    }
+
+    fn try_alloc_with<'s, T: Trace + 's>(&'s self, value: T, header: fn(usize, bool, u32) -> Header, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<ScopeLocal<'heap, 's, T>, AllocError> {
         const { assert!(align_of::<T>() <= GRANULE, "object data alignment must not exceed 8 bytes") };
-        let bytes = (HEADER + size_of::<T>() + tail).next_multiple_of(GRANULE);
+        let bytes = AllocError::checked(HEADER + size_of::<T>(), tail)?;
         let large = bytes > LARGE;
-        let p = if large { self.heap().alloc_large(bytes) } else { self.alloc_small(bytes) };
+        let (p, run) = if large {
+            let p = Large::alloc(bytes).ok_or(AllocError::OutOfMemory { bytes })?;
+            (p.as_ptr(), Some(p.cast::<Header>()))
+        } else {
+            (self.alloc_small(bytes), None)
+        };
         // Normally: young (mark 0 ≠ the last completed epoch; it lives in a block swept before being handed out, or a new one, so the sweep in progress never touches it).
         // During concurrent marking: black allocation (marked with this round right away, together with its lines)
         let marking = self.marking.get();
@@ -1626,8 +1694,12 @@ impl<'heap> Scope<'heap, '_> {
             p.cast::<Header>().write(header(bytes, large, mark));
             let data = Header::data(p.cast()).cast::<T>();
             data.write(value);
+            // Registered once header and value are written, before the tail: if `fill` panics, sweeping still frees the object (its tail is plain data)
+            if let Some(p) = run {
+                self.heap().publish_large(p, bytes);
+            }
             fill(core::slice::from_raw_parts_mut(data.add(1).cast::<MaybeUninit<u8>>(), tail));
-            ScopeLocal::from_data(data)
+            Ok(ScopeLocal::from_data(data))
         }
     }
 
@@ -3013,6 +3085,7 @@ impl<'xheap> CrossHeapScope<'xheap, '_> {
         const {
             assert!(!core::mem::needs_drop::<T>(), "public heap objects must not have destructors");
             assert!(align_of::<T>() <= GRANULE, "object data alignment must not exceed 8 bytes");
+            assert!(PHEADER + size_of::<T>() <= MAX_OBJECT, "the object fits one header");
         };
         let bytes = (PHEADER + size_of::<T>()).next_multiple_of(GRANULE);
         let ty = self.heap.type_of::<T>(self.tlab);

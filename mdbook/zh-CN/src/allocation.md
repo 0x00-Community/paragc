@@ -43,6 +43,11 @@
 
 j8 的每个 JS 字符串都这样存字节。`alloc_shared_tail` 是可共享对象的同一种分配（见[晋升](promotion.md)）。
 
+尾巴的长度来自程序，可能比一个对象允许的大小（`MAX_OBJECT`，含头和值）还大。`Scope::try_alloc_tail`（以及
+`try_alloc_handle_tail`、`try_alloc_shared_tail`、`try_alloc_shared_handle_tail`）对这种请求返回
+`AllocError::TooLarge`，系统给不出内存的大对象返回 `AllocError::OutOfMemory`，这时什么都没拿、没登记、没计数。
+普通的 `alloc_tail` 遇到过大的请求会 panic，同样在拿任何东西之前。大对象要等头和值写好之后才交给清扫，因为清扫按头里的大小释放它。
+
 ## 跨回收的缓冲
 
 缓冲记得自己属于哪个堆、哪一次回收。回收之后它从头开始，因为清扫可能已经重新给它的块分了类。

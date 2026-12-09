@@ -94,6 +94,9 @@ const SIZE_BITS: u32 = 24;
 const SIZE_MASK: u32 = (1 << SIZE_BITS) - 1;
 const RC_BITS: u32 = 6;
 const RC_SHIFT: u32 = SIZE_BITS;
+/// The largest object in bytes (header, value and tail): the header's size field holds at most this many granules. Larger requests are refused before
+/// anything is taken ([`crate::AllocError::TooLarge`]).
+pub const MAX_OBJECT: usize = SIZE_MASK as usize * GRANULE;
 /// Reference count ceiling: once reached the count sticks (no more increments or decrements) and is left to tracing
 const RC_MAX: u32 = (1 << RC_BITS) - 1;
 const RC_MASK: u32 = RC_MAX << RC_SHIFT;
@@ -214,9 +217,11 @@ impl Header {
 }
 
 impl Core {
+    /// `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory).
     pub fn new(bytes: usize, large: bool, mark: u32) -> Self {
-        let granules = u32::try_from(bytes / GRANULE).expect("object too large");
-        assert!(granules <= SIZE_MASK, "object too large (at most 128 MiB per object)");
+        debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(GRANULE), "allocation checks the size first");
+        #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK granules")]
+        let granules = (bytes / GRANULE) as u32;
         Self { mark: AtomicU32::new(mark), info: AtomicU32::new(granules | if large { LARGE_BIT } else { 0 }) }
     }
 

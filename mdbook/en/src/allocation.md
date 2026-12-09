@@ -48,6 +48,13 @@ end of marking.
 j8 stores the bytes of every JS string this way. `alloc_shared_tail` is the same for shareable objects (see
 [Promotion](promotion.md)).
 
+The tail's length comes from the program, so it can be larger than one object may be (`MAX_OBJECT`, header and value
+included). `Scope::try_alloc_tail` (and `try_alloc_handle_tail`, `try_alloc_shared_tail`, `try_alloc_shared_handle_tail`)
+refuse such a request with `AllocError::TooLarge`, and a large object the system has no memory for with
+`AllocError::OutOfMemory`. Nothing is taken, registered or counted then. The plain `alloc_tail` panics on a request
+that is too large, also before taking anything. A large object is handed to sweeping only once its header and value
+are written, because sweeping frees it with the size its header holds.
+
 ## Buffers across collections
 
 A buffer remembers the heap and the collection count it belongs to. After a collection it starts over, because the
