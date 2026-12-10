@@ -29,18 +29,24 @@ Nobody reads those bits earlier: the buffer owns its blocks until the next colle
 
 ## Where blocks come from
 
-On Linux:
+On Linux and macOS:
 
 - each heap maps 2 MiB chunks itself and cuts them into aligned blocks;
 - a returned block first goes to a **warm pool** and keeps its memory, because the next round probably needs as many
   blocks;
-- only when the warm pool is full is the block `madvise(MADV_DONTNEED)`ed, giving its memory back; its address then
-  goes to a cold pool for reuse. Warm blocks are handed out first;
-- the chunks are unmapped when the heap is dropped.
+- only when the warm pool is full is the block's memory given back; its address then goes to a cold pool for reuse.
+  Warm blocks are handed out first. Linux uses `madvise(MADV_DONTNEED)`. On macOS, where that frees nothing,
+  `madvise(MADV_FREE_REUSABLE)` takes the pages off the process's footprint at once (the kernel reclaims them under
+  pressure, and the resident size falls then), and `MADV_FREE_REUSE` counts them again when the block is taken back,
+  as macOS's malloc does;
+- the chunks are unmapped when the heap is dropped, which returns everything at once.
 
-paragc bypasses glibc here: aligned allocations cost extra, and memory freed to glibc is not returned to the system.
+paragc bypasses the system allocator here: aligned allocations cost extra, and memory freed to glibc or to macOS's
+malloc stays resident in its regions, also after the heap is gone.
 
-On macOS, Windows and under Miri, blocks come from the global allocator.
+On Windows and under Miri, blocks come from the global allocator. Large objects get their own mapping only on Linux;
+on macOS a fresh mapping per large object made allocating and freeing them about 6 times slower than the system
+allocator's reuse.
 
 ## The object header
 

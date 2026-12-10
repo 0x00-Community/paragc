@@ -29,10 +29,10 @@ use core::mem::needs_drop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::alloc::{Layout, handle_alloc_error};
-#[cfg(any(not(target_os = "linux"), miri))]
+#[cfg(any(not(mapped), miri))]
 use std::alloc::{alloc, dealloc};
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(mapped, not(miri)))]
 use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::Backoff;
 
@@ -55,7 +55,9 @@ pub const GRANULES: usize = BLOCK / GRANULE;
 pub const BITS: usize = u64::BITS as usize;
 /// Large object threshold (bytes including the header): above it an object is allocated on its own, outside blocks
 pub const LARGE: usize = BLOCK / 2;
-/// Large objects of at least this size get their own mmap (Linux): munmap returns them to the system immediately (large blocks freed to the global allocator are often kept)
+/// Large objects of at least this size get their own mmap (Linux): munmap returns them to the system immediately (large blocks freed to glibc are often kept). Not on macOS: a fresh
+/// mapping is faulted in page by page, which made allocating and freeing large objects about 6 times slower than reusing what the system allocator keeps (whose freed pages
+/// leave the footprint on their own); a host that wants them mapped sooner can do so in its global allocator.
 #[cfg(all(target_os = "linux", not(miri)))]
 pub const LARGE_MMAP: usize = 64 * 1024;
 
@@ -713,34 +715,36 @@ impl Block {
     }
 }
 
-/// How much to map from the system at once and cut into blocks (Linux)
-#[cfg(all(target_os = "linux", not(miri)))]
+/// How much to map from the system at once and cut into blocks (Linux and macOS)
+#[cfg(all(mapped, not(miri)))]
 const CHUNK: usize = 2 * 1024 * 1024;
 
 /// Where private heap blocks come from and go back to (one per heap).
 ///
-/// Linux: mmap chunks of our own ([`CHUNK`]) and cut them into [`BLOCK`]-aligned blocks for a free pool (bypassing glibc: aligned allocation costs extra, and memory freed to it is
-/// not returned to the system). Returned blocks go to the warm pool first and keep their memory (the next round probably needs as many blocks, so `madvise` and faulting back in would be wasted); only when the warm pool is full (cap: see
-/// [`Pages::set_warm_cap`]) does `madvise(MADV_DONTNEED)` give the physical memory back, with the address going to the cold pool for reuse. Warm blocks are handed out first.
-/// The mapped chunks are unmapped together when the heap is dropped. Other platforms and Miri use the global allocator.
+/// Linux and macOS: mmap chunks of our own ([`CHUNK`]) and cut them into [`BLOCK`]-aligned blocks for a free pool (bypassing the system allocator: aligned allocation costs extra,
+/// and memory freed to glibc or to macOS's malloc stays resident in its regions). Returned blocks go to the warm pool first and keep their memory (the next round probably needs as
+/// many blocks, so `madvise` and faulting back in would be wasted); only when the warm pool is full (cap: see [`Pages::set_warm_cap`]) is the physical memory given back, with the
+/// address going to the cold pool for reuse: `madvise(MADV_DONTNEED)` on Linux; on macOS, where that frees nothing, `madvise(MADV_FREE_REUSABLE)`, which takes the pages off the
+/// process's footprint at once (the kernel reclaims them under pressure; resident size falls then) and is undone with `MADV_FREE_REUSE` when the block is taken again, as macOS's
+/// malloc does. The mapped chunks are unmapped together when the heap is dropped, which returns everything at once. Other platforms and Miri use the global allocator.
 #[derive(Default)]
 pub struct Pages {
     /// Blocks handed out and not given back ([`Pages::held`])
     held: core::sync::atomic::AtomicUsize,
-    /// Free blocks (addresses) without physical memory (newly cut or `madvise`d)
-    #[cfg(all(target_os = "linux", not(miri)))]
+    /// Free blocks (addresses) without physical memory (newly cut or discarded)
+    #[cfg(all(mapped, not(miri)))]
     free: Injector<usize>,
     /// Free blocks (addresses) whose memory is kept
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     warm: Injector<usize>,
     /// Blocks in the warm pool (may briefly overcount: incremented before pushing)
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     warm_len: core::sync::atomic::AtomicUsize,
     /// At most this many blocks kept warm
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     warm_cap: core::sync::atomic::AtomicUsize,
     /// Mapped chunks (start addresses), unmapped on drop
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     chunks: Injector<usize>,
 }
 
@@ -750,7 +754,7 @@ impl Pages {
         self.held.load(Ordering::Relaxed)
     }
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     fn steal(pool: &Injector<usize>) -> Option<NonNull<Meta>> {
         loop {
             match pool.steal() {
@@ -765,7 +769,7 @@ impl Pages {
     }
 
     /// Keep at most `cap` blocks warm; the excess goes back to the system now. `usize::MAX`: give nothing back (when the whole chunk is about to be unmapped).
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     pub fn set_warm_cap(&self, cap: usize) {
         self.warm_cap.store(cap, Ordering::Relaxed);
         while self.warm_len.load(Ordering::Relaxed) > cap {
@@ -778,17 +782,22 @@ impl Pages {
         }
     }
 
-    #[cfg(any(not(target_os = "linux"), miri))]
-    #[expect(clippy::unused_self, reason = "same signature as the Linux version")]
+    #[cfg(any(not(mapped), miri))]
+    #[expect(clippy::unused_self, reason = "same signature as the mapped version")]
     pub fn set_warm_cap(&self, _cap: usize) {}
 
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     fn take(&self) -> NonNull<Meta> {
         if let Some(p) = Self::steal(&self.warm) {
             self.warm_len.fetch_sub(1, Ordering::Relaxed);
             return p;
         }
         if let Some(p) = Self::steal(&self.free) {
+            // SAFETY: the block lies in a chunk mapped by this object and is unused; REUSE only counts its pages in the footprint again (harmless for a block never discarded)
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::madvise(p.as_ptr().cast(), BLOCK, libc::MADV_FREE_REUSE)
+            };
             return p;
         }
         let base = self.map_chunk();
@@ -801,7 +810,7 @@ impl Pages {
     }
 
     /// Map [`CHUNK`] bytes aligned to [`BLOCK`] (map one extra block, then unmap the excess at both ends after aligning).
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     fn map_chunk(&self) -> *mut u8 {
         let len = CHUNK + BLOCK;
         // SAFETY: an anonymous private mapping with valid arguments
@@ -827,7 +836,7 @@ impl Pages {
     }
 
     /// SAFETY (caller): `p` comes from this object's [`Pages::take`] and is never used again.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     unsafe fn give(&self, p: NonNull<Meta>) {
         if self.warm_len.fetch_add(1, Ordering::Relaxed) < self.warm_cap.load(Ordering::Relaxed) {
             self.warm.push(p.as_ptr().expose_provenance());
@@ -839,30 +848,34 @@ impl Pages {
     }
 
     /// Give the physical memory back to the system and put the block in the cold pool. SAFETY (caller): as for [`Pages::give`].
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(mapped, not(miri)))]
     unsafe fn discard(&self, p: NonNull<Meta>) {
-        // SAFETY: the block lies in a chunk mapped by this object; DONTNEED only drops the contents, the address stays usable
-        unsafe { libc::madvise(p.as_ptr().cast(), BLOCK, libc::MADV_DONTNEED) };
+        #[cfg(target_os = "linux")]
+        const ADVICE: libc::c_int = libc::MADV_DONTNEED;
+        #[cfg(target_os = "macos")]
+        const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
+        // SAFETY: the block lies in a chunk mapped by this object; the advice only drops the contents (blocks never rely on them), the address stays usable
+        unsafe { libc::madvise(p.as_ptr().cast(), BLOCK, ADVICE) };
         self.free.push(p.as_ptr().expose_provenance());
     }
 
-    #[cfg(any(not(target_os = "linux"), miri))]
-    #[expect(clippy::unused_self, reason = "same signature as the Linux version")]
+    #[cfg(any(not(mapped), miri))]
+    #[expect(clippy::unused_self, reason = "same signature as the mapped version")]
     fn take(&self) -> NonNull<Meta> {
         // SAFETY: LAYOUT has a non-zero size
         let p = unsafe { alloc(Block::LAYOUT) };
         NonNull::new(p.cast()).unwrap_or_else(|| handle_alloc_error(Block::LAYOUT))
     }
 
-    #[cfg(any(not(target_os = "linux"), miri))]
-    #[expect(clippy::unused_self, reason = "same signature as the Linux version")]
+    #[cfg(any(not(mapped), miri))]
+    #[expect(clippy::unused_self, reason = "same signature as the mapped version")]
     unsafe fn give(&self, p: NonNull<Meta>) {
         // SAFETY: from take, with the same LAYOUT
         unsafe { dealloc(p.as_ptr().cast(), Block::LAYOUT) };
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(mapped, not(miri)))]
 impl Drop for Pages {
     fn drop(&mut self) {
         loop {
