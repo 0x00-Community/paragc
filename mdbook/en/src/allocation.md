@@ -27,7 +27,8 @@ An object above `LARGE` (16 KiB) is allocated on its own:
 - up to 64 KiB, from runs of blocks;
 - from 64 KiB, with its own `mmap`.
 
-Large objects are never moved. Sweeping frees them whole.
+Large objects are never moved. Sweeping frees them whole. Their size is rounded up to whole lines (256 bytes), which
+the header counts, so one object can be just under 4 GiB (`MAX_OBJECT`).
 
 ## Black allocation
 
@@ -48,6 +49,13 @@ end of marking.
 j8 stores the bytes of every JS string this way. `alloc_shared_tail` is the same for shareable objects (see
 [Promotion](promotion.md)).
 
+The tail's length comes from the program, so it can be larger than one object may be (`MAX_OBJECT`, header and value
+included). `Scope::try_alloc_tail` (and `try_alloc_handle_tail`, `try_alloc_shared_tail`, `try_alloc_shared_handle_tail`)
+refuse such a request with `AllocError::TooLarge`, and a large object the system has no memory for with
+`AllocError::OutOfMemory`. Nothing is taken, registered or counted then. The plain `alloc_tail` panics on a request
+that is too large, also before taking anything. A large object is handed to sweeping only once its header and value
+are written, because sweeping frees it with the size its header holds.
+
 ## Buffers across collections
 
 A buffer remembers the heap and the collection count it belongs to. After a collection it starts over, because the
@@ -67,14 +75,36 @@ inside a block never looks at the limit, and with no limit armed the check is on
 The hook runs inside an allocation, so it must not touch the heap: it sets a flag that the runtime above acts on at a
 safe point or at its next check. j8 uses it for a heap limit: the hook interrupts the running JS, which asks the
 embedder's callback for a new limit and stops the JS when the callback does not raise it. Memory that objects own outside
-the heap (a `Vec`, an `ArrayBuffer`'s bytes) is not counted, and neither is allocation in a cross-heap.
+the heap counts only when it is charged (see below). Allocation in a cross-heap is not counted.
+
+## Bytes outside the heap
+
+An object can own memory the heap never sees, such as a `Vec` or an `ArrayBuffer`'s bytes. Without telling the heap,
+a program that makes and drops big buffers and little else never makes a collection due, and the buffers are freed
+late. `Scope::charge_external(bytes)` (or `Heap::charge_external`) tells it. The bytes then count like a large object
+made now:
+
+- in `Heap::used`, so against the limit (the limit hook can fire on the charge);
+- towards the collection threshold;
+- in the growth policy, once they survive a collection.
+
+The returned `ExternalCharge` gives the bytes back when dropped. Keep it with the memory, inside the object, so that
+finalizing the object gives the bytes back with it. A charge refers only to the heap's counter, so it may be dropped on
+a collector thread or after the heap is gone. For memory that grows or shrinks, `ExternalCharge::merge` takes a new
+charge of the same heap into it and `ExternalCharge::release` gives part of it back. `Heap::is_charged` tells whether a charge counts against this heap, for
+memory that moves between heaps.
+
+A runtime that must refuse an allocation over its limit (a JavaScript `RangeError`) cannot always collect on the spot.
+`Heap::taken_since_collection` (also on `Scope`) is what the collection threshold is compared with: the bytes taken in
+blocks and large objects plus the bytes charged since the last collection. It bounds the garbage among newly made
+objects, so the runtime can tell whether the collection it is waiting for may bring `used` back under the limit.
 
 ## The collection threshold
 
 `Heap::set_collect_threshold(Some(bytes))` says when a collection is due: once `bytes` were newly taken since the last
-collection (blocks taken for allocation and large objects made, the same count as `Stats::allocated`). `None`, the
-default, keeps the growth policy of `collect_if_needed`: live bytes after the last collection times `GROWTH`, at least
-`MIN_TRIGGER`. `collect_if_needed` collects at exactly this threshold, so the hook and the policy never disagree.
+collection (blocks taken for allocation and large objects made, the same count as `Stats::allocated`, plus bytes
+charged outside the heap). `None`, the default, keeps the growth policy of `collect_if_needed`: live bytes after the
+last collection plus the charged bytes that survived it, times `GROWTH`, at least `MIN_TRIGGER`. `collect_if_needed` collects at exactly this threshold, so the hook and the policy never disagree.
 
 The first block taken or large object made past it calls the hook set with `Heap::on_collect_needed`, once, on the
 allocating thread; `Heap::request_collect()` (also `Scope::request_collect`) calls the same hook from any thread, for a

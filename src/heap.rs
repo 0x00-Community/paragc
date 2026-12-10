@@ -40,9 +40,10 @@ use crate::Handle;
 use crate::handle::{Tag, ScopeLocalInternal, HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable};
 #[cfg(crossheap)]
 use crate::handle::{EdgeMap, CrossHeapGlobal, CrossHeapBrand, CrossHeapLocal, CrossHeapLocalInternal, CrossHeapGlobalInternal, STAMP_MASK, Shared, Signature, WeakWord};
-use crate::layout::{BLOCK, Block, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, LINE, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, GRANULE, GROWTH, HEADER, Header, LARGE, MAX_EPOCH, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, FRAG_NUM, FRAG_DEN, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
+use crate::layout::{BLOCK, Block, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, LINE, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, GRANULE, GROWTH, HEADER, Header, LARGE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, FRAG_NUM, FRAG_DEN, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
+use crate::layout::Core;
 #[cfg(crossheap)]
-use crate::layout::{Core, State};
+use crate::layout::State;
 #[cfg(crossheap)]
 use crate::layout::{ATTACH_CAP, ATTACH_OFF, Attachment, BlockState, Entry, Kind, MAP_CAP, PAGE, PHEADER, PHeader, Segment, Super, TYPE_CAP, TypeEntry, WindowLayout};
 use crate::mark::Marking;
@@ -116,8 +117,15 @@ pub struct Heap<'heap> {
     handles: RootTable,
     /// Bytes newly taken since the last collection (counted by blocks / large objects)
     allocated: AtomicUsize,
+    /// Bytes newly charged outside the heap since the last collection ([`Heap::charge_external`]): they make a collection due as `allocated` does,
+    /// but are kept apart from it because they are not blocks (spare and warm blocks follow `allocated`)
+    external_allocated: AtomicUsize,
     /// Bytes of the large objects the heap holds now ([`Heap::used`]; its blocks are counted by [`Pages`])
     large_bytes: AtomicUsize,
+    /// Bytes its objects own outside the heap now ([`Scope::charge_external`]); shared with the charges, which give their bytes back when dropped, on any thread
+    external: Arc<AtomicUsize>,
+    /// [`Heap::external`] when the last collection's sweep was done: the external bytes that survived it, for the growth policy
+    external_live: AtomicUsize,
     /// Held bytes past which taking a block or making a large object calls the limit hook once ([`Heap::set_limit`]); [`NO_LIMIT`] when disarmed
     limit: AtomicUsize,
     /// Called on the allocating thread when the held bytes first pass the limit ([`Heap::on_limit`])
@@ -192,6 +200,74 @@ const NO_LIMIT: usize = usize::MAX;
 /// [`Heap::set_collect_threshold`] unset: the growth policy of [`Heap::collect_if_needed`] decides.
 const AUTO_THRESHOLD: usize = usize::MAX;
 
+/// Bytes an object owns outside its heap, counted by the heap ([`Heap::charge_external`]) until this is dropped. It holds no reference to the heap itself,
+/// only to its counter, so it can be dropped on any thread and outlive the heap.
+#[derive(Debug)]
+pub struct ExternalCharge {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl ExternalCharge {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Take `other` into this charge, for memory that grew: both must be charged to the same heap.
+    ///
+    /// # Panics
+    ///
+    /// If `other` is charged to another heap.
+    pub fn merge(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.counter, &other.counter), "charges of two heaps cannot be merged");
+        self.bytes += core::mem::take(&mut other.bytes);
+    }
+
+    /// Give back `bytes` of this charge now (all of it at most), for memory that shrank.
+    pub fn release(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        self.counter.fetch_sub(bytes, Ordering::Relaxed);
+        self.bytes -= bytes;
+    }
+}
+
+impl Drop for ExternalCharge {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Why a `try_` allocation ([`Scope::try_alloc_tail`] and the others) was refused. Nothing was taken, registered or counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocError {
+    /// The object (header, value and tail) would be larger than [`MAX_OBJECT`] bytes; `bytes` is `usize::MAX` when the size does not even fit a word
+    TooLarge { bytes: usize },
+    /// The system had no memory for a large object of `bytes` bytes
+    OutOfMemory { bytes: usize },
+}
+
+impl AllocError {
+    /// The granule-aligned size of an object of `fixed` bytes (header and value) with a `tail`, or [`AllocError::TooLarge`].
+    fn checked(fixed: usize, tail: usize) -> Result<usize, Self> {
+        match fixed.checked_add(tail).and_then(|b| b.checked_next_multiple_of(GRANULE)) {
+            Some(bytes) if bytes <= MAX_OBJECT => Ok(bytes),
+            Some(bytes) => Err(Self::TooLarge { bytes }),
+            None => Err(Self::TooLarge { bytes: usize::MAX }),
+        }
+    }
+}
+
+impl core::fmt::Display for AllocError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooLarge { bytes } => write!(f, "object too large: {bytes} bytes (at most {MAX_OBJECT} per object)"),
+            Self::OutOfMemory { bytes } => write!(f, "out of memory for a large object of {bytes} bytes"),
+        }
+    }
+}
+
+impl core::error::Error for AllocError {}
+
 /// Heap statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -201,6 +277,8 @@ pub struct Stats {
     pub allocated: usize,
     pub blocks: usize,
     pub large: usize,
+    /// Bytes charged with [`Scope::charge_external`] now
+    pub external: usize,
     pub collections: u64,
     /// How many of them were young collections
     pub young_collections: u64,
@@ -262,7 +340,10 @@ impl<'heap> Heap<'heap> {
             weaks: Arc::default(),
             handles: RootTable::default(),
             allocated: AtomicUsize::new(0),
+            external_allocated: AtomicUsize::new(0),
             large_bytes: AtomicUsize::new(0),
+            external: Arc::new(AtomicUsize::new(0)),
+            external_live: AtomicUsize::new(0),
             limit: AtomicUsize::new(NO_LIMIT),
             on_limit: None,
             threshold: AtomicUsize::new(AUTO_THRESHOLD),
@@ -657,10 +738,31 @@ impl<'heap> Heap<'heap> {
         self.on_limit = Some(Box::new(hook));
     }
 
-    /// Bytes the heap holds now, what [`Heap::set_limit`] compares against: its blocks (32 KiB each) plus its large objects. It goes down only when
-    /// sweeping gives blocks back or frees large objects, so it does not depend on which collection ran last.
+    /// Bytes the heap holds now, what [`Heap::set_limit`] compares against: its blocks (32 KiB each), its large objects and the bytes its objects own outside
+    /// it ([`Heap::external`]). It goes down only when sweeping gives blocks back or frees large objects, or a charge is dropped, so it does not depend on which collection ran last.
     pub fn used(&self) -> usize {
-        self.pages.held() * BLOCK + self.large_bytes.load(Ordering::Relaxed)
+        self.pages.held() * BLOCK + self.large_bytes.load(Ordering::Relaxed) + self.external()
+    }
+
+    /// Bytes charged with [`Scope::charge_external`] and not yet given back.
+    pub fn external(&self) -> usize {
+        self.external.load(Ordering::Relaxed)
+    }
+
+    /// Charge `bytes` that an object of this heap owns outside it (a buffer's bytes): they count like a large object made now — in [`Heap::used`], against the
+    /// limit and towards the next collection — until the returned charge is dropped. Dropping it (on any thread, also after the heap is gone) gives them back;
+    /// keep it with the memory, so that finalizing the object gives the bytes back with it.
+    pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
+        self.external.fetch_add(bytes, Ordering::Relaxed);
+        self.external_allocated.fetch_add(bytes, Ordering::Relaxed);
+        self.check_limit();
+        self.check_collect();
+        ExternalCharge { counter: Arc::clone(&self.external), bytes }
+    }
+
+    /// Whether `charge` counts against this heap.
+    pub fn is_charged(&self, charge: &ExternalCharge) -> bool {
+        Arc::ptr_eq(&self.external, &charge.counter)
     }
 
     fn check_limit(&self) {
@@ -676,9 +778,9 @@ impl<'heap> Heap<'heap> {
         }
     }
 
-    /// Set the collection threshold: once `bytes` were newly taken since the last collection (blocks taken for allocation and large objects made), a collection is due —
-    /// [`Heap::collect_if_needed`] collects, and the hook set with [`Heap::on_collect_needed`] is called. `None` returns to the growth policy (live bytes after the last
-    /// collection times [`GROWTH`], at least [`MIN_TRIGGER`]).
+    /// Set the collection threshold: once `bytes` were newly taken since the last collection (blocks taken for allocation, large objects made and bytes charged with
+    /// [`Heap::charge_external`]), a collection is due — [`Heap::collect_if_needed`] collects, and the hook set with [`Heap::on_collect_needed`] is called. `None` returns
+    /// to the growth policy (live bytes after the last collection plus the external bytes that survived it, times [`GROWTH`], at least [`MIN_TRIGGER`]).
     pub fn set_collect_threshold(&self, bytes: Option<NonZeroUsize>) {
         self.threshold.store(bytes.map_or(AUTO_THRESHOLD, NonZeroUsize::get), Ordering::Relaxed);
     }
@@ -686,7 +788,7 @@ impl<'heap> Heap<'heap> {
     /// The bytes newly taken since the last collection at which a collection is due: the threshold set with [`Heap::set_collect_threshold`], or the growth policy.
     pub fn collect_threshold(&self) -> usize {
         match self.threshold.load(Ordering::Relaxed) {
-            AUTO_THRESHOLD => self.sweeper.live().max(MIN_TRIGGER) * GROWTH,
+            AUTO_THRESHOLD => (self.sweeper.live() + self.external_live.load(Ordering::Relaxed)).max(MIN_TRIGGER) * GROWTH,
             bytes => bytes,
         }
     }
@@ -709,8 +811,15 @@ impl<'heap> Heap<'heap> {
         }
     }
 
+    /// What the collection threshold is compared with: bytes taken in blocks and large objects plus bytes charged outside the heap since the last collection.
+    /// It bounds what became garbage among the newly made objects, so a runtime that finds [`Heap::used`] over its limit can tell whether a collection may
+    /// bring it back under.
+    pub fn taken_since_collection(&self) -> usize {
+        self.allocated.load(Ordering::Relaxed) + self.external_allocated.load(Ordering::Relaxed)
+    }
+
     fn check_collect(&self) {
-        if self.on_collect.is_some() && self.collect_armed.load(Ordering::Relaxed) && self.allocated.load(Ordering::Relaxed) >= self.collect_threshold() {
+        if self.on_collect.is_some() && self.collect_armed.load(Ordering::Relaxed) && self.taken_since_collection() >= self.collect_threshold() {
             self.request_collect();
         }
     }
@@ -723,21 +832,25 @@ impl<'heap> Heap<'heap> {
     /// (mutators may run meanwhile and also sweep along); on return all of the previous round's dead objects are finalized.
     pub fn sweep_concurrently(&self) {
         let pool = self.pool();
+        let swept = !self.decs.is_empty() || !self.sweeper.is_done();
         if !self.decs.is_empty() {
             Releaser::new(&self.decs, &self.dirty, pool.threads(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(pool);
         }
         self.sweeper.finish(pool, self, self.parallel_drop.load(Ordering::Relaxed));
+        // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
+        if swept {
+            self.external_live.store(self.external(), Ordering::Relaxed);
+        }
     }
 
-    fn alloc_large(&self, bytes: usize) -> *mut u8 {
-        // SAFETY: Large::alloc never returns null (failure goes to handle_alloc_error)
-        let p = unsafe { NonNull::new_unchecked(Large::alloc(bytes)) };
-        self.large.push(Large(p.cast()));
+    /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
+    /// so it must never see one whose header was not written.
+    fn publish_large(&self, p: NonNull<Header>, bytes: usize) {
+        self.large.push(Large(p));
         self.allocated.fetch_add(bytes, Ordering::Relaxed);
         self.large_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.check_limit();
         self.check_collect();
-        p.as_ptr()
     }
 
     pub fn stats(&self) -> Stats {
@@ -746,6 +859,7 @@ impl<'heap> Heap<'heap> {
             allocated: self.allocated.load(Ordering::Relaxed),
             blocks: self.blocks.len(),
             large: self.large.len(),
+            external: self.external(),
             collections: self.collections,
             young_collections: self.young_collections,
             evacuated_blocks: self.evacuated.0,
@@ -758,7 +872,7 @@ impl<'heap> Heap<'heap> {
     /// one per [`YOUNG_PER_FULL`], to recount soon. Returns true if it collected.
     pub fn collect_if_needed(&mut self) -> bool {
         let live = self.sweeper.live().max(MIN_TRIGGER);
-        let due = *self.allocated.get_mut() >= self.collect_threshold();
+        let due = self.taken_since_collection() >= self.collect_threshold();
         if due {
             let every = if *self.rc_valid.get_mut() { YOUNG_PER_FULL_RC } else { YOUNG_PER_FULL };
             // Fragmented: blocks take FRAG_RATIO times more than "live + what this round may allocate" ⇒ a full collection (with evacuation) without waiting for its turn
@@ -900,6 +1014,7 @@ impl<'heap> Heap<'heap> {
         self.evacuated = (0, moved.into_inner());
         self.young_allocated = *self.allocated.get_mut();
         *self.allocated.get_mut() = 0;
+        *self.external_allocated.get_mut() = 0;
         *self.collect_armed.get_mut() = true;
         self.collections += 1;
         self.young_collections += 1;
@@ -1091,6 +1206,7 @@ impl<'heap> Heap<'heap> {
         self.epoch = epoch;
         *self.marking.get_mut() = 0;
         *self.allocated.get_mut() = 0;
+        *self.external_allocated.get_mut() = 0;
         *self.collect_armed.get_mut() = true;
         self.collections += 1;
     }
@@ -1487,9 +1603,29 @@ impl<'heap> Scope<'heap, '_> {
         self.heap().used()
     }
 
+    /// [`Heap::external`] from inside a scope.
+    pub fn external(&self) -> usize {
+        self.heap().external()
+    }
+
     /// [`Heap::request_collect`] from inside a scope.
     pub fn request_collect(&self) -> bool {
         self.heap().request_collect()
+    }
+
+    /// [`Heap::charge_external`] from inside a scope.
+    pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
+        self.heap().charge_external(bytes)
+    }
+
+    /// [`Heap::is_charged`] from inside a scope.
+    pub fn is_charged(&self, charge: &ExternalCharge) -> bool {
+        self.heap().is_charged(charge)
+    }
+
+    /// [`Heap::taken_since_collection`] from inside a scope.
+    pub fn taken_since_collection(&self) -> usize {
+        self.heap().taken_since_collection()
     }
 
     /// [`Heap::set_collect_threshold`] from inside a scope.
@@ -1605,11 +1741,50 @@ impl<'heap> Scope<'heap, '_> {
         self.alloc_with(value, Header::new_shared::<T>, tail, fill)
     }
 
+    /// As [`Scope::alloc_tail`], but a request too large for one object ([`MAX_OBJECT`] bytes with header and value) or a large object the system has no memory for
+    /// is refused with an error. Nothing is taken, registered or counted then, and `value` is dropped.
+    pub fn try_alloc_tail<'s, T: Trace + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<ScopeLocal<'heap, 's, T>, AllocError> {
+        self.try_alloc_with(value, Header::new::<T>, tail, fill)
+    }
+
+    /// As [`Scope::alloc_handle_tail`], refusing as [`Scope::try_alloc_tail`] does.
+    pub fn try_alloc_handle_tail<'s, T: Trace + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<Handle<'heap, 's, T>, AllocError> {
+        self.try_alloc_tail(value, tail, fill).map(|gc| self.handle_for(gc))
+    }
+
+    /// As [`Scope::alloc_shared_tail`], refusing as [`Scope::try_alloc_tail`] does.
+    #[cfg(crossheap)]
+    pub fn try_alloc_shared_tail<'s, T: Trace + Shared + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<ScopeLocal<'heap, 's, T>, AllocError> {
+        self.try_alloc_with(value, Header::new_shared::<T>, tail, fill)
+    }
+
+    /// As [`Scope::alloc_shared_handle_tail`], refusing as [`Scope::try_alloc_tail`] does.
+    #[cfg(crossheap)]
+    pub fn try_alloc_shared_handle_tail<'s, T: Trace + Shared + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<Handle<'heap, 's, T>, AllocError> {
+        self.try_alloc_shared_tail(value, tail, fill).map(|gc| self.shared_handle_for(gc))
+    }
+
+    /// The infallible allocations: a request too large for one object panics before anything is taken; a large object the system has no memory for
+    /// goes to the allocation error handler, as any Rust allocation does.
     fn alloc_with<'s, T: Trace + 's>(&'s self, value: T, header: fn(usize, bool, u32) -> Header, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> ScopeLocal<'heap, 's, T> {
+        match self.try_alloc_with(value, header, tail, fill) {
+            Ok(gc) => gc,
+            Err(AllocError::OutOfMemory { bytes }) => std::alloc::handle_alloc_error(Large::layout(bytes)),
+            Err(e @ AllocError::TooLarge { .. }) => panic!("{e}"),
+        }
+    }
+
+    fn try_alloc_with<'s, T: Trace + 's>(&'s self, value: T, header: fn(usize, bool, u32) -> Header, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> Result<ScopeLocal<'heap, 's, T>, AllocError> {
         const { assert!(align_of::<T>() <= GRANULE, "object data alignment must not exceed 8 bytes") };
-        let bytes = (HEADER + size_of::<T>() + tail).next_multiple_of(GRANULE);
+        let bytes = AllocError::checked(HEADER + size_of::<T>(), tail)?;
         let large = bytes > LARGE;
-        let p = if large { self.heap().alloc_large(bytes) } else { self.alloc_small(bytes) };
+        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
+        let (p, run) = if large {
+            let p = Large::alloc(bytes).ok_or(AllocError::OutOfMemory { bytes })?;
+            (p.as_ptr(), Some(p.cast::<Header>()))
+        } else {
+            (self.alloc_small(bytes), None)
+        };
         // Normally: young (mark 0 ≠ the last completed epoch; it lives in a block swept before being handed out, or a new one, so the sweep in progress never touches it).
         // During concurrent marking: black allocation (marked with this round right away, together with its lines)
         let marking = self.marking.get();
@@ -1626,8 +1801,12 @@ impl<'heap> Scope<'heap, '_> {
             p.cast::<Header>().write(header(bytes, large, mark));
             let data = Header::data(p.cast()).cast::<T>();
             data.write(value);
+            // Registered once header and value are written, before the tail: if `fill` panics, sweeping still frees the object (its tail is plain data)
+            if let Some(p) = run {
+                self.heap().publish_large(p, bytes);
+            }
             fill(core::slice::from_raw_parts_mut(data.add(1).cast::<MaybeUninit<u8>>(), tail));
-            ScopeLocal::from_data(data)
+            Ok(ScopeLocal::from_data(data))
         }
     }
 
@@ -2900,6 +3079,7 @@ impl<'h> Promoter<'h> {
         let data = unsafe { &*from }.bytes() - HEADER;
         let bytes = (PHEADER + data).next_multiple_of(GRANULE);
         let large = bytes > LARGE;
+        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
         let (p, run) = if large {
             let (p, first, n) = self.heap.alloc_large(bytes);
             (p, Some((first, n)))
@@ -3013,10 +3193,12 @@ impl<'xheap> CrossHeapScope<'xheap, '_> {
         const {
             assert!(!core::mem::needs_drop::<T>(), "public heap objects must not have destructors");
             assert!(align_of::<T>() <= GRANULE, "object data alignment must not exceed 8 bytes");
+            assert!(PHEADER + size_of::<T>() <= MAX_OBJECT, "the object fits one header");
         };
         let bytes = (PHEADER + size_of::<T>()).next_multiple_of(GRANULE);
         let ty = self.heap.type_of::<T>(self.tlab);
         let large = bytes > LARGE;
+        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
         let (p, run) = if large {
             let (p, first, n) = self.heap.alloc_large(bytes);
             (p, Some((first, n)))

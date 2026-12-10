@@ -93,7 +93,7 @@ heap.collect();
 | --- | --- |
 | 块 | 按 32 KiB 对齐，对象地址抹低位就是块起点；块头是行标记（每行一个 `u32` 纪元）和对象起点位图（每 8 字节一位）。分配缓冲把落在同一个位图字里的对象起点位攒着，换字、领新块或 `scope` 返回时一次原子 OR 写进去（之前没人读：两次回收之间块只归这个缓冲，后台释放只清老对象的位） |
 | 分配 | 分配缓冲拿着一个块，在「行标记 ≠ 当前纪元」的连续空行里碰撞；放不下找下一个空洞，块用完了依次领「有空行的块」→「全空的块」→ 新块。比一行大、当前空洞放不下的对象走溢出游标（Immix 的溢出分配）：它先在可用块里找有够大连续空行的（最多看 8 个），没有就开新块，当前空洞留给小对象。超过半块（16 KiB）的对象单独分配，64 KiB 起单独 mmap |
-| 块的来源 | 每个堆自己 mmap 2 MiB 一段，切成按 32 KiB 对齐的块；还回来的块 `madvise(MADV_DONTNEED)` 后地址进无锁池复用，堆析构时解除映射（不经 glibc：对齐分配有额外开销，释放的内存它也不还给系统）。其他平台与 Miri 下走全局分配器 |
+| 块的来源 | Linux 和 macOS 上每个堆自己 mmap 2 MiB 一段，切成按 32 KiB 对齐的块；热池之外还回来的块把内存还给系统（Linux `MADV_DONTNEED`，macOS `MADV_FREE_REUSABLE`），地址进无锁池复用，堆析构时解除映射（不经系统分配器：对齐分配有额外开销，还给 glibc 或 macOS malloc 的内存留着常驻）。其他平台与 Miri 下走全局分配器 |
 | 对象头 | 24 字节：追踪函数、析构函数、标记纪元（原子）、粒度数（最高位 = 大对象） |
 | 标记 | 根分给各工人；`swap(纪元)` 抢到的线程负责这个对象：写它跨的行标记、压进自己的队列（没有边的类型不压） |
 | 结束判定 | 自己的队列空、也偷不到 ⇒ 空闲计数 +1，边等边偷；全部工人空闲 ⇒ 结束 |
@@ -133,7 +133,7 @@ heap.collect();
 - `ScopeLocal<'heap, 'scope, T>` 是 `#[repr(transparent)]` 的 `NonNull<T>`。`ScopeLocal::from_raw` 把同一次 `scope` 里 `ScopeLocal::as_ptr` 得到的数据指针变回 `ScopeLocal`
   （比如从 NaN-boxing 的值里解出来）。存进堆对象里的裸地址回收器看不见：类型的 `Trace` 要用 `from_raw` 把它变回来报给
   `Tracer::edge`，并在 `relocate` 里交给 `Tracer::relocate`、把新地址写回去。
-- `Slot` / `WordSlot` 占两个字（值与上次计入的值）。`WordSlot` 里带指针标签的字必须指着同一个堆里活着的对象。单个对象的数据至多 128 MiB。
+- `Slot` / `WordSlot` 占两个字（值与上次计入的值）。`WordSlot` 里带指针标签的字必须指着同一个堆里活着的对象。单个对象至多 `MAX_OBJECT` 字节（含头，略小于 4 GiB）；`try_alloc_tail` 对更大的请求返回错误。
 - 暂停式回收会搬对象。`ScopeLocal` 只在一次 `scope` 里有效，所以察觉不到，但 `ScopeLocal::as_ptr` 两次 `scope` 之间可能不同。
   手写有边的 `Trace` 还要实现 `relocate`（derive 会生成）。
 - 不要在同一个堆的 `scope` 里调用 `mark_concurrently`：它会一直等自己走空。
