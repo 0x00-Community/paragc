@@ -21,7 +21,7 @@
 //! Memory freed in destructors was mostly allocated on mutator threads, and freeing it across threads makes the allocator contend (glibc's arena locks).
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::alloc::{Layout, alloc, dealloc};
 
 use crossbeam_deque::{Injector, Steal, Worker};
 use crossbeam_utils::{Backoff, CachePadded};
@@ -46,24 +46,17 @@ impl Large {
         Layout::from_size_align(bytes, GRANULE).expect("object too large")
     }
 
-    /// Allocate `bytes` bytes (at least a header): on Linux, sizes of at least [`LARGE_MMAP`] get their own mapping (returned to the system when freed); the rest use the global allocator.
-    pub fn alloc(bytes: usize) -> *mut u8 {
+    /// Allocate `bytes` bytes (at least a header, at most [`crate::MAX_OBJECT`]): on Linux, sizes of at least [`LARGE_MMAP`] get their own mapping (returned to the system when freed); the rest use the global allocator.
+    /// None when the system has no memory for it. [`Large::free`] gives it back the same way, from the size the object's header holds.
+    pub fn alloc(bytes: usize) -> Option<NonNull<u8>> {
         #[cfg(all(target_os = "linux", not(miri)))]
         if bytes >= LARGE_MMAP {
             // SAFETY: an anonymous private mapping with valid arguments
             let p = unsafe { libc::mmap(core::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-            if p == libc::MAP_FAILED {
-                handle_alloc_error(Self::layout(bytes));
-            }
-            return p.cast();
+            return if p == libc::MAP_FAILED { None } else { NonNull::new(p.cast()) };
         }
-        let layout = Self::layout(bytes);
         // SAFETY: the size is non-zero (at least a header)
-        let p = unsafe { alloc(layout) };
-        if p.is_null() {
-            handle_alloc_error(layout);
-        }
-        p
+        NonNull::new(unsafe { alloc(Self::layout(bytes)) })
     }
 
     fn header(&self) -> &Header {

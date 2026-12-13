@@ -26,7 +26,7 @@
 - 64 KiB 以内，从一串连续的块里分配；
 - 64 KiB 起，单独 `mmap`。
 
-大对象从不搬动，清扫时整个释放。
+大对象从不搬动，清扫时整个释放。它的大小向上取整到整行（256 字节），对象头记行数，所以单个对象可以到略小于 4 GiB（`MAX_OBJECT`）。
 
 ## 黑分配
 
@@ -43,6 +43,11 @@
 
 j8 的每个 JS 字符串都这样存字节。`alloc_shared_tail` 是可共享对象的同一种分配（见[晋升](promotion.md)）。
 
+尾巴的长度来自程序，可能比一个对象允许的大小（`MAX_OBJECT`，含头和值）还大。`Scope::try_alloc_tail`（以及
+`try_alloc_handle_tail`、`try_alloc_shared_tail`、`try_alloc_shared_handle_tail`）对这种请求返回
+`AllocError::TooLarge`，系统给不出内存的大对象返回 `AllocError::OutOfMemory`，这时什么都没拿、没登记、没计数。
+普通的 `alloc_tail` 遇到过大的请求会 panic，同样在拿任何东西之前。大对象要等头和值写好之后才交给清扫，因为清扫按头里的大小释放它。
+
 ## 跨回收的缓冲
 
 缓冲记得自己属于哪个堆、哪一次回收。回收之后它从头开始，因为清扫可能已经重新给它的块分了类。
@@ -55,13 +60,28 @@ j8 的每个 JS 字符串都这样存字节。`alloc_shared_tail` 是可共享�
 块内分配从不看上限，没设上限时每取一个块只多读一次原子量。
 
 钩子在分配里面跑，不能碰堆：它只置一个标志，由上层运行时在安全点或下一个检查点处理。j8 用它做堆上限：钩子打断正在跑的 JS，由 JS 线程向
-嵌入方的回调要新上限，回调不抬高上限就中止 JS。对象自己持有的堆外内存（`Vec`、`ArrayBuffer` 的字节）不计入，cross-heap 里的分配也不计入。
+嵌入方的回调要新上限，回调不抬高上限就中止 JS。对象自己持有的堆外内存只有记了账才计入（见下）。cross-heap 里的分配不计入。
+
+## 堆外的字节
+
+对象可以持有堆看不见的内存，比如 `Vec` 或 `ArrayBuffer` 的字节。不告诉堆的话，一个只造大缓冲、用完就丢、几乎不分配别的东西的程序永远到不了回收时机，
+缓冲释放得很晚。`Scope::charge_external(bytes)`（或 `Heap::charge_external`）告诉堆，这些字节就像刚造的大对象一样计数：
+
+- 计入 `Heap::used`，所以受上限约束（记账时就可能触发上限钩子）；
+- 计入回收阈值；
+- 活过一次回收后计入增长策略。
+
+返回的 `ExternalCharge` 被丢弃时把字节还回去。把它和那块内存放在一起、放在对象里，对象终结时字节就一起还了。记账只引用堆的计数器，
+所以可以在回收线程上丢弃，也可以在堆没了之后丢弃。内存变大或变小时，`ExternalCharge::merge` 把同一个堆的新记账并进来，`ExternalCharge::release` 还回一部分。`Heap::is_charged` 判断一笔记账是不是记在这个堆上，供在堆之间移动的内存用。
+
+运行时超过上限时可能要拒绝一次分配（JavaScript 的 `RangeError`），但未必能当场回收。`Heap::taken_since_collection`（`Scope` 上也有）就是回收阈值比较的那个数：
+上次回收以来取来的块和大对象字节，加上堆外记账的字节。它给新造对象里的垃圾定了上界，运行时据此判断它在等的那次回收能不能把 `used` 降回上限以下。
 
 ## 回收阈值
 
 `Heap::set_collect_threshold(Some(bytes))` 规定什么时候该回收：上次回收以来新占用了 `bytes` 字节（取来分配的块和大对象，与
-`Stats::allocated` 是同一个数）。缺省的 `None` 沿用 `collect_if_needed` 的增长策略：上次回收后的存活字节 × `GROWTH`，至少
-`MIN_TRIGGER`。`collect_if_needed` 正好在这个阈值回收，所以钩子和回收策略不会对不上。
+`Stats::allocated` 是同一个数，再加上堆外记账的字节）。缺省的 `None` 沿用 `collect_if_needed` 的增长策略：上次回收后的存活字节加上活过那次回收的
+堆外记账字节，× `GROWTH`，至少 `MIN_TRIGGER`。`collect_if_needed` 正好在这个阈值回收，所以钩子和回收策略不会对不上。
 
 越过之后取的第一个块或大对象在分配线程上调一次 `Heap::on_collect_needed` 设的钩子；`Heap::request_collect()`（以及
 `Scope::request_collect`）可以从任何线程调同一个钩子，用于宿主的内存压力通知或测试里的 `gc()`。回收之前不会再调，每次回收（完整、
