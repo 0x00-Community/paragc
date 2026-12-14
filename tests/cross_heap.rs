@@ -271,9 +271,9 @@ fn two_mappings_of_one_heap() {
             let mut k = 0;
             while done.load(Ordering::Acquire) < 8 {
                 if k % 2 == 0 {
-                    a.collect()
+                    a.collect();
                 } else {
-                    b.collect()
+                    b.collect();
                 }
                 k += 1;
             }
@@ -599,7 +599,7 @@ fn references_to_a_dead_heap_do_not_crash() {
         y.scope(|my| {
             y_link.get(my).next.set(my, mx, Some(x_link.get(mx)));
             x_link.get(mx).next.set(mx, my, Some(my.alloc(Link::alone(2))));
-        })
+        });
     });
     let x_number = x.id();
     // Another region in the same process also maps x

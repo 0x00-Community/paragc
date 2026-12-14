@@ -181,9 +181,9 @@ fn concurrent_marking_while_rewriting() {
             }
         });
         if round % 2 == 0 {
-            heap.collect_young()
+            heap.collect_young();
         } else {
-            heap.collect()
+            heap.collect();
         }
         assert_eq!(walk(&heap, &root), LEN);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
