@@ -53,12 +53,7 @@ impl SharedDerive {
         if !self.repr_c()? {
             return Err(syn::Error::new(Span::call_site(), "public heap types need #[repr(C)] (so the layout agrees across processes and binaries)"));
         }
-        let members: Vec<syn::Member> = s
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(i, f)| f.ident.clone().map_or_else(|| syn::Member::Unnamed(syn::Index::from(i)), syn::Member::Named))
-            .collect();
+        let members: Vec<syn::Member> = s.fields.iter().enumerate().map(|(i, f)| f.ident.clone().map_or_else(|| syn::Member::Unnamed(syn::Index::from(i)), syn::Member::Named)).collect();
         let types: Vec<&Type> = s.fields.iter().map(|f| &f.ty).collect();
         let mut generics = self.input.generics.clone();
         let params: Vec<Ident> = generics.type_params().map(|p| p.ident.clone()).collect();

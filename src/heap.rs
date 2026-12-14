@@ -21,13 +21,13 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::{NonNull, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(crossheap)]
 use core::time::Duration;
 #[cfg(crossheap)]
-use std::io;
-#[cfg(crossheap)]
 use std::fs::File;
+#[cfg(crossheap)]
+use std::io;
 #[cfg(crossheap)]
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -35,26 +35,28 @@ use std::sync::{Arc, OnceLock};
 use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::{Backoff, CachePadded};
 
-use crate::{ScopeLocal, Trace};
 use crate::Handle;
-use crate::handle::{Tag, ScopeLocalInternal, HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable};
 #[cfg(crossheap)]
-use crate::handle::{EdgeMap, CrossHeapGlobal, CrossHeapBrand, CrossHeapLocal, CrossHeapLocalInternal, CrossHeapGlobalInternal, STAMP_MASK, Shared, Signature, WeakWord};
-use crate::layout::{BLOCK, Block, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, LINE, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, GRANULE, GROWTH, HEADER, Header, LARGE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, FRAG_NUM, FRAG_DEN, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
+use crate::handle::{CrossHeapBrand, CrossHeapGlobal, CrossHeapGlobalInternal, CrossHeapLocal, CrossHeapLocalInternal, EdgeMap, STAMP_MASK, Shared, Signature, WeakWord};
+use crate::handle::{HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable, ScopeLocalInternal, Tag};
 use crate::layout::Core;
 #[cfg(crossheap)]
 use crate::layout::State;
 #[cfg(crossheap)]
 use crate::layout::{ATTACH_CAP, ATTACH_OFF, Attachment, BlockState, Entry, Kind, MAP_CAP, PAGE, PHEADER, PHeader, Segment, Super, TYPE_CAP, TypeEntry, WindowLayout};
+use crate::layout::{
+    BLOCK, Block, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, Pages, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC,
+};
 use crate::mark::Marking;
 #[cfg(crossheap)]
 use crate::mark::{Marker, Member};
 #[cfg(crossheap)]
 use crate::shm::{Liveness, Process, REGION, Region, Registry, Space, WINDOW, WINDOWS};
 use crate::sweep::{Large, Outcome, Releaser, Sink, Sweeper};
-use crate::sync::{Pool, SegVec};
 #[cfg(crossheap)]
 use crate::sync::{FutexWord, Retry, Stack};
+use crate::sync::{Pool, SegVec};
+use crate::{ScopeLocal, Trace};
 
 pub struct Heap<'heap> {
     /// The heap's brand: [`ScopeGlobal`]s and [`Weak`]s carry it, so they are used only with this heap
@@ -951,7 +953,9 @@ impl<'heap> Heap<'heap> {
             // SAFETY: no mutators
             unsafe { self.roots.pinned(|h| pinned.push(h)) };
             Marking::seed(&self.grey, &pinned, epoch);
-            let slots: &[usize] = if mode == YoungEvacuation::Full { &remembered } else {
+            let slots: &[usize] = if mode == YoungEvacuation::Full {
+                &remembered
+            } else {
                 // Objects pointed to directly by old objects are marked in place too
                 Marking::seed_slots(&self.grey, &remembered, epoch);
                 &[]
@@ -1319,7 +1323,6 @@ impl HeapInternal for Heap<'_> {
         Arc::as_ptr(&self.roots).addr()
     }
 }
-
 
 /// The sweeper hands a swept item back to the heap: blocks go into the block table and usable ones onto available; live large objects return to the large object table.
 impl Sink for Heap<'_> {
@@ -3112,7 +3115,6 @@ impl CrossHeapInternal for CrossHeap<'_> {
     }
 }
 
-
 /// Inside scope: increment this attachment's count on the way in and decrement on the way out (also on panic).
 ///
 /// Entering increments the count before checking the collection request, and a collector sets the request before checking the counts (all SeqCst): at least one side sees the other, so no
@@ -3187,7 +3189,6 @@ pub struct CrossHeapScope<'xheap, 'life> {
 
 #[cfg(crossheap)]
 impl<'xheap> CrossHeapScope<'xheap, '_> {
-
     /// Allocate an object. The type must not have a destructor (checked at compile time).
     pub fn alloc<'s, T: Shared>(&'s self, value: T) -> CrossHeapLocal<'xheap, 's, T> {
         const {

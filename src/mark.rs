@@ -21,30 +21,30 @@
 //! edges into another heap of the group go to that heap (marked with its epoch) and are reported to `found` (to rebuild cross-heap registrations later); edges leaving the group are not followed.
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::num::{NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize};
+use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::{Backoff, CachePadded};
 
-use crate::{ScopeLocal, Handle, HandleSlot, Slot, WordSlot};
-use crate::handle::{ScopeLocalInternal, HandleInternal, RawSlot, RootTable, SlotInternal, WordSlotInternal};
 #[cfg(crossheap)]
 use crate::handle::{EDGE_KINDS, FAR_EDGE, HANDLE_EDGE, PTR_EDGE, WORD_EDGE, word_pointer};
+use crate::handle::{HandleInternal, RawSlot, RootTable, ScopeLocalInternal, SlotInternal, WordSlotInternal};
 #[cfg(crossheap)]
 use crate::heap::{Inner, Promoter};
 #[cfg(crossheap)]
-use crate::shm::Region;
-use crate::layout::{Block, Claim, Header, Pages};
-#[cfg(crossheap)]
 #[cfg(crossheap)]
 use crate::layout::PHeader;
+use crate::layout::{Block, Claim, Header, Pages};
+#[cfg(crossheap)]
+use crate::shm::Region;
 #[cfg(crossheap)]
 use crate::shm::WINDOWS;
 use crate::sync::{Pool, SegVec};
+use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 
 /// A type that can live in the heap. Generate it with `#[derive(Trace)]`; do not write it by hand.
 ///
@@ -121,7 +121,6 @@ enum EdgeKind {
 const PROMOTED_ITEM: usize = 1;
 
 impl Tracer<'_> {
-
     fn inc(&self, header: *const Header) {
         #[cfg(crossheap)]
         if Region::holds_fixed(header.addr()) {
@@ -177,7 +176,6 @@ impl Tracer<'_> {
     pub fn answer<T: crate::Shared>(&mut self) {
         self.answer = self.promoter.map(Promoter::type_of::<T>);
     }
-
 }
 
 #[cfg(crossheap)]
@@ -501,7 +499,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 }
 
-
 // SAFETY: a ScopeLocal is itself an edge
 unsafe impl<T: Trace> Trace for ScopeLocal<'_, '_, T> {
     fn trace(&self, t: &mut Tracer<'_>) {
@@ -539,10 +536,7 @@ unsafe impl Trace for WordSlot<'_, '_> {
 unsafe impl<T: Trace> Trace for Handle<'_, '_, T> {
     fn trace(&self, t: &mut Tracer<'_>) {
         #[cfg(crossheap)]
-        assert!(
-            !t.in_shared || Region::holds_fixed(HandleInternal::entry_addr(*self)),
-            "a cross-heap object holds a handle from the private handle table (allocate the handle object with Scope::alloc_shared_handle)"
-        );
+        assert!(!t.in_shared || Region::holds_fixed(HandleInternal::entry_addr(*self)), "a cross-heap object holds a handle from the private handle table (allocate the handle object with Scope::alloc_shared_handle)");
         t.handle(HandleInternal::header(*self), T::NO_EDGES);
     }
 
@@ -576,9 +570,47 @@ macro_rules! leaf {
 }
 
 leaf!(
-    (), bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, String, str, Duration,
-    NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize,
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize,
+    (),
+    bool,
+    char,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    f32,
+    f64,
+    String,
+    str,
+    Duration,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroUsize,
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroIsize,
+    AtomicBool,
+    AtomicU8,
+    AtomicU16,
+    AtomicU32,
+    AtomicU64,
+    AtomicUsize,
+    AtomicI8,
+    AtomicI16,
+    AtomicI32,
+    AtomicI64,
+    AtomicIsize,
 );
 
 // SAFETY: no value
@@ -751,9 +783,7 @@ impl<'g> Crew<'g> {
     fn steal(&self, me: usize, local: &Worker<usize>) -> Option<usize> {
         let n = self.stealers.len();
         loop {
-            let found = core::iter::once(self.grey.steal_batch_and_pop(local))
-                .chain((1..n).map(|k| self.stealers[(me + k) % n].steal_batch_and_pop(local)))
-                .collect::<Steal<usize>>();
+            let found = core::iter::once(self.grey.steal_batch_and_pop(local)).chain((1..n).map(|k| self.stealers[(me + k) % n].steal_batch_and_pop(local))).collect::<Steal<usize>>();
             match found {
                 Steal::Success(item) => return Some(item),
                 Steal::Empty => return None,
@@ -1142,13 +1172,7 @@ impl<'h> Marker<'h> {
         for (m, member) in members.iter().enumerate() {
             by_heap[member.heap.index()] = Some(m);
         }
-        Self {
-            members,
-            by_heap,
-            found,
-            private: None,
-            crew: Crew::new(workers, grey),
-        }
+        Self { members, by_heap, found, private: None, crew: Crew::new(workers, grey) }
     }
 
     /// Report slots pointing at private heap objects to `private`.

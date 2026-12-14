@@ -10,13 +10,13 @@ mod shm;
 mod sweep;
 mod sync;
 
-pub use handle::{Brand, Far, ScopeLocal, Handle, HandleSlot, ScopeGlobal, Slot, Weak, WordSlot, word_pointer, RAW_TAG, WORD_PAYLOAD, WORD_POINTER_MIN};
+pub use handle::{Brand, Far, Handle, HandleSlot, RAW_TAG, ScopeGlobal, ScopeLocal, Slot, WORD_PAYLOAD, WORD_POINTER_MIN, Weak, WordSlot, word_pointer};
 #[cfg(crossheap)]
-pub use handle::{EdgeMap, CrossHeapGlobal, CrossHeapBrand, CrossHeapLocal, CrossHeapRef, CrossHeapSlot, CrossHeapWeak, SIGNATURE_BYTES, Shared, Signature};
+pub use handle::{CrossHeapBrand, CrossHeapGlobal, CrossHeapLocal, CrossHeapRef, CrossHeapSlot, CrossHeapWeak, EdgeMap, SIGNATURE_BYTES, Shared, Signature};
 pub use heap::{AllocError, ExternalCharge, GroupMember, Heap, Scope, Stats, Tlab, YoungEvacuation};
-pub use layout::MAX_OBJECT;
 #[cfg(crossheap)]
-pub use heap::{HeapDead, CrossHeap, CrossHeapScope, CrossHeapStats};
+pub use heap::{CrossHeap, CrossHeapScope, CrossHeapStats, HeapDead};
+pub use layout::MAX_OBJECT;
 pub use mark::{Trace, Tracer};
 pub use paragc_macros::{Shared, Trace};
 #[cfg(crossheap)]

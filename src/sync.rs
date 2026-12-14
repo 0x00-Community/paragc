@@ -11,9 +11,9 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 #[cfg(crossheap)]
 use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 #[cfg(crossheap)]
 use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -513,10 +513,7 @@ pub trait FutexWord {
 #[cfg(all(crossheap, not(miri)))]
 impl FutexWord for AtomicU32 {
     fn wait(&self, expected: u32, timeout: Duration) {
-        let ts = libc::timespec {
-            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
-            tv_nsec: timeout.subsec_nanos().into(),
-        };
+        let ts = libc::timespec { tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX), tv_nsec: timeout.subsec_nanos().into() };
         // SAFETY: the word stays valid in shared memory; FUTEX_WAIT only reads it
         unsafe { libc::syscall(libc::SYS_futex, self.as_ptr(), libc::FUTEX_WAIT, expected, &raw const ts) };
     }

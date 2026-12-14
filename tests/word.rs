@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use paragc::{ScopeLocal, Heap, ScopeGlobal, Trace, Tracer, WORD_PAYLOAD, WordSlot, YoungEvacuation, brand, word_pointer};
+use paragc::{Heap, ScopeGlobal, ScopeLocal, Trace, Tracer, WORD_PAYLOAD, WordSlot, YoungEvacuation, brand, word_pointer};
 
 /// Counts on drop (no ScopeLocal, so it may have Drop).
 struct Counted(Arc<AtomicUsize>);
@@ -180,7 +180,11 @@ fn concurrent_marking_while_rewriting() {
                 cur = node(next);
             }
         });
-        if round % 2 == 0 { heap.collect_young() } else { heap.collect() }
+        if round % 2 == 0 {
+            heap.collect_young()
+        } else {
+            heap.collect()
+        }
         assert_eq!(walk(&heap, &root), LEN);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
     }

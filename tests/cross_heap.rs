@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use paragc::{HeapDead, Heap, CrossHeapGlobal, CrossHeapLocal, CrossHeap, CrossHeapRef, CrossHeapSlot, CrossHeapSpace, CrossHeapWeak, ScopeGlobal, SIGNATURE_BYTES, Shared, Signature, Trace, brand, cross_heap_brand};
+use paragc::{CrossHeap, CrossHeapGlobal, CrossHeapLocal, CrossHeapRef, CrossHeapSlot, CrossHeapSpace, CrossHeapWeak, Heap, HeapDead, SIGNATURE_BYTES, ScopeGlobal, Shared, Signature, Trace, brand, cross_heap_brand};
 
 /// Collector threads per heap (fewer under Miri)
 const THREADS: NonZeroUsize = NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
@@ -270,7 +270,11 @@ fn two_mappings_of_one_heap() {
         s.spawn(|| {
             let mut k = 0;
             while done.load(Ordering::Acquire) < 8 {
-                if k % 2 == 0 { a.collect() } else { b.collect() }
+                if k % 2 == 0 {
+                    a.collect()
+                } else {
+                    b.collect()
+                }
                 k += 1;
             }
         });
@@ -319,14 +323,16 @@ fn private_heap_holds_public_handles() {
     };
     public.collect();
     assert_eq!(public.stats().live, NODE * usize::try_from(LEN).unwrap(), "handles in the private heap are roots of the public heap");
-    let total = private.scope(|m| public.scope(|pm| {
-        let (mut s, mut cur) = (0, Some(m.scope_in(&card).public.get(pm)));
-        while let Some(n) = cur {
-            s += n.value;
-            cur = n.next.get(pm);
-        }
-        s
-    }));
+    let total = private.scope(|m| {
+        public.scope(|pm| {
+            let (mut s, mut cur) = (0, Some(m.scope_in(&card).public.get(pm)));
+            while let Some(n) = cur {
+                s += n.value;
+                cur = n.next.get(pm);
+            }
+            s
+        })
+    });
     assert_eq!(total, triangle(LEN));
     // The private heap's collection finalizes the Card ⇒ the handle returns its entry ⇒ the public heap's next collection reclaims the whole chain
     drop(card);
@@ -589,10 +595,12 @@ fn references_to_a_dead_heap_do_not_crash() {
     // y_link (in y, with a handle) → x_link (in x) → y_only (in y, pointed to only by x_link: the registration's holder is x)
     let x_link = x.scope(|m| m.global::<LinkB>(m.alloc(Link::alone(0))));
     let y_link = y.scope(|m| m.global::<LinkB>(m.alloc(Link::alone(1))));
-    x.scope(|mx| y.scope(|my| {
-        y_link.get(my).next.set(my, mx, Some(x_link.get(mx)));
-        x_link.get(mx).next.set(mx, my, Some(my.alloc(Link::alone(2))));
-    }));
+    x.scope(|mx| {
+        y.scope(|my| {
+            y_link.get(my).next.set(my, mx, Some(x_link.get(mx)));
+            x_link.get(mx).next.set(mx, my, Some(my.alloc(Link::alone(2))));
+        })
+    });
     let x_number = x.id();
     // Another region in the same process also maps x
     let other = CrossHeapSpace::reserve().unwrap();
@@ -929,11 +937,7 @@ fn tails_travel_with_their_objects() {
     heap.attach_cross_heap(&cross).unwrap();
     let roots = heap.scope(|m| {
         let len = |n: usize| u64::try_from(n).unwrap();
-        [
-            m.global::<BytesB>(m.alloc_shared_tail(Bytes { len: len(SMALL) }, SMALL, Bytes::fill(SMALL))),
-            m.global::<BytesB>(m.alloc_shared_tail(Bytes { len: len(BIG) }, BIG, Bytes::fill(BIG))),
-            m.global::<BytesB>(m.alloc_tail(Bytes { len: len(SMALL) }, SMALL, Bytes::fill(SMALL))),
-        ]
+        [m.global::<BytesB>(m.alloc_shared_tail(Bytes { len: len(SMALL) }, SMALL, Bytes::fill(SMALL))), m.global::<BytesB>(m.alloc_shared_tail(Bytes { len: len(BIG) }, BIG, Bytes::fill(BIG))), m.global::<BytesB>(m.alloc_tail(Bytes { len: len(SMALL) }, SMALL, Bytes::fill(SMALL)))]
     });
     heap.collect_young();
     heap.collect();

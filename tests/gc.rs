@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use paragc::{ScopeLocal, Heap, ScopeGlobal, Slot, Trace, Tracer, YoungEvacuation, brand};
+use paragc::{Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, YoungEvacuation, brand};
 
 #[derive(Trace)]
 struct Node<'heap, 'scope> {
@@ -471,14 +471,9 @@ impl Ledger {
     fn x_tree<'h>(&self, heap: &Heap<'h>, guests: Vec<(usize, ScopeGlobal<'static, 'static, XB>)>) -> ScopeGlobal<'h, 'h, XB> {
         heap.scope_shared(|m| {
             let mut guests = guests.into_iter();
-            let mut level: Vec<_> = (0..X_LEAVES)
-                .map(|_| m.alloc(XNode { left: Slot::default(), right: Slot::default(), guest: guests.next(), tag: self.tag() }))
-                .collect();
+            let mut level: Vec<_> = (0..X_LEAVES).map(|_| m.alloc(XNode { left: Slot::default(), right: Slot::default(), guest: guests.next(), tag: self.tag() })).collect();
             while level.len() > 1 {
-                level = level
-                    .chunks(2)
-                    .map(|pair| m.alloc(XNode { left: pair[0].into(), right: pair[1].into(), guest: None, tag: self.tag() }))
-                    .collect();
+                level = level.chunks(2).map(|pair| m.alloc(XNode { left: pair[0].into(), right: pair[1].into(), guest: None, tag: self.tag() })).collect();
             }
             m.global(level[0])
         })

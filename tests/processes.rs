@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use paragc::{Heap, HeapDead, CrossHeapGlobal, CrossHeap, CrossHeapRef, CrossHeapSlot, CrossHeapSpace, ScopeGlobal, Shared, Trace, brand, cross_heap_brand};
+use paragc::{CrossHeap, CrossHeapGlobal, CrossHeapRef, CrossHeapSlot, CrossHeapSpace, Heap, HeapDead, ScopeGlobal, Shared, Trace, brand, cross_heap_brand};
 
 const THREADS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 /// Public heap object header
@@ -200,17 +200,7 @@ impl Kid {
         if persist {
             cmd.env(PERSIST, "1");
         }
-        let mut child = cmd
-            .args(["--exact", "child", "--nocapture", "--test-threads", "1", "-q"])
-            .env(ROLE, role.name())
-            .env(PATH, path)
-            .env(ANCHOR, anchor.to_string())
-            .env(CHAIN, chain.to_string())
-            .env(ROUNDS, rounds.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = cmd.args(["--exact", "child", "--nocapture", "--test-threads", "1", "-q"]).env(ROLE, role.name()).env(PATH, path).env(ANCHOR, anchor.to_string()).env(CHAIN, chain.to_string()).env(ROUNDS, rounds.to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
         let input = child.stdin.take().unwrap();
         Self { child, out, input }

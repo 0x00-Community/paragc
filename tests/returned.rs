@@ -54,11 +54,7 @@ fn memory_the_heap_no_longer_needs_goes_back_to_the_system() {
         heap.collect();
         heap.collect();
         let (_, charged) = held();
-        assert!(
-            charged < charged_before + 64 * MIB,
-            "a collection that freed everything gives the blocks past those kept for reuse back: {} MiB still charged",
-            mib(charged.saturating_sub(charged_before))
-        );
+        assert!(charged < charged_before + 64 * MIB, "a collection that freed everything gives the blocks past those kept for reuse back: {} MiB still charged", mib(charged.saturating_sub(charged_before)));
     });
     let (rss, charged) = held();
     assert!(rss < rss_before + 32 * MIB, "a dropped heap leaves nothing resident: {} MiB more than before", mib(rss.saturating_sub(rss_before)));
