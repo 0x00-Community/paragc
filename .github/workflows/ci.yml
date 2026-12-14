@@ -113,6 +113,9 @@ jobs:
           echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           echo "CARGO_HOME=$cache/cargo" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=$cache/target" >> "$GITHUB_ENV"
+          # keep the target directory under its cap (env TARGET_MAX_GB, 60 GiB by default); see sweep-target.py
+          python3 -I .github/ci/sweep-target.py "$cache/target" --max-gb "${TARGET_MAX_GB:-60}" ||
+            echo "::warning::sweep-target.py failed; building with the target directory as it is"
       - name: Install the Linux build libraries
         if: runner.environment == 'github-hosted' && runner.os == 'Linux' && env.APT_PACKAGES != ''
         run: |
