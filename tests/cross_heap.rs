@@ -11,6 +11,8 @@ use paragc::{CrossHeap, CrossHeapGlobal, CrossHeapLocal, CrossHeapRef, CrossHeap
 const THREADS: NonZeroUsize = NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
 /// Public heap object header
 const HEADER: usize = 16;
+/// A large object takes whole lines: the unit its header counts its size in
+const LINE: usize = 256;
 
 #[repr(C)]
 #[derive(Shared)]
@@ -146,7 +148,7 @@ fn large_public_objects() {
     let kept = chain(1_000);
     drop(chain(5_000));
     heap.collect();
-    let big = (HEADER + size_of::<Big<'static, 'static>>()).next_multiple_of(8);
+    let big = (HEADER + size_of::<Big<'static, 'static>>()).next_multiple_of(LINE);
     assert_eq!(heap.stats().live, big * usize::try_from(COUNT).unwrap());
     heap.scope(|m| {
         let (mut cur, mut i) = (Some(kept.get(m)), COUNT);
