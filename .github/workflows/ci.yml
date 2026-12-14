@@ -1,0 +1,199 @@
+name: ci
+
+# Lib-class CI (the same file in every library repository; only the values under `env` and the branch lists under
+# `on` differ). A push to the line's branch or a feature branch, and a pull request to the line, get: formatting;
+# then, on Linux x86_64 (.248, self-hosted) and macOS arm64 (the self-hosted Mac, or GitHub's macOS runner while the
+# Mac is offline), Clippy with warnings as errors, the unit tests through nextest (on .248 inside a bwrap sandbox),
+# the repository's extra suite if it has one, and its JS typecheck and tests if it has JS. The toolchain is the one
+# rust-toolchain.toml names. No product build, no release.
+on:
+  push:
+    branches: [main, 'claude/**']
+    paths-ignore: ['docs/**', '**/*.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # values: what differs between repositories
+  X86_RUNNER: '["self-hosted","Linux","X64","dopame-linux-x64"]'
+  ARM_RUNNER: '["self-hosted","macOS","ARM64","dopame-mac-arm64"]'
+  ARM_RUNNER_NAME: dopame-mac-arm64-paragc
+  # Linux build libraries for a GitHub-hosted runner (.248 has them)
+  APT_PACKAGES: ''
+  CLIPPY_ARGS: --workspace --all-targets --all-features
+  NEXTEST_ARGS: --workspace --all-features
+  EXTRA_TESTS: ''
+  BUN_DIR: ''
+  BUN_VERSION: ''
+  # the same everywhere
+  ARM_FALLBACK: '"macos-15"'
+  NEXTEST_VERSION: '0.9.152'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  runners:
+    name: Choose the runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      x86: ${{ steps.choose.outputs.x86 }}
+      arm: ${{ steps.choose.outputs.arm }}
+    steps:
+      - id: choose
+        env:
+          # a fine-grained token that can only read this repository's administration (runner status); GITHUB_TOKEN
+          # cannot see self-hosted runners
+          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: |
+          # .248 runs the x86 jobs. The Mac runs the ARM job unless it is known to be offline; then GitHub's does
+          arm=$ARM_RUNNER
+          if [[ -z $GH_TOKEN ]]; then
+            echo "::notice::no RUNNER_STATUS_TOKEN; the Mac runs the ARM job"
+          elif ! online=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
+              --jq '[.runners[] | select(.status == "online") | .name] | join(" ")'); then
+            echo "::warning::cannot read the runner status; the Mac runs the ARM job"
+          elif [[ " $online " != *" $ARM_RUNNER_NAME "* ]]; then
+            echo "::notice::$ARM_RUNNER_NAME is offline; GitHub's macOS runner runs the ARM job"
+            arm=$ARM_FALLBACK
+          fi
+          printf 'x86=%s\narm=%s\n' "$X86_RUNNER" "$arm" | tee -a "$GITHUB_OUTPUT"
+
+  fmt:
+    name: Formatting
+    needs: runners
+    runs-on: ${{ fromJSON(needs.runners.outputs.x86) }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Use the runner's rustup
+        if: runner.environment == 'self-hosted'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: cargo fmt --all --check
+
+  test:
+    name: ${{ matrix.name }}
+    needs: runners
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            arch: x86
+          - name: macOS arm64
+            arch: arm
+    runs-on: ${{ fromJSON(matrix.arch == 'x86' && needs.runners.outputs.x86 || needs.runners.outputs.arm) }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure the self-hosted build directories
+        if: runner.environment == 'self-hosted'
+        run: |
+          # kept between runs next to the checkout, apart from the runner user's own cargo; two build jobs, as the
+          # machine is shared
+          cache="$(dirname "$GITHUB_WORKSPACE")/.ci-cache"
+          mkdir -p "$cache/cargo" "$cache/target"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$cache/cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$cache/target" >> "$GITHUB_ENV"
+      - name: Install the Linux build libraries
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux' && env.APT_PACKAGES != ''
+        run: |
+          sudo -n apt-get update -q
+          # shellcheck disable=SC2086 # a list of packages
+          sudo -n apt-get install -y -q --no-install-recommends $APT_PACKAGES
+      - name: Install the toolchain of rust-toolchain.toml
+        run: |
+          # installed here, outside the test sandbox's read-only root
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'Runner: %s\nCommit: %s\n' "$RUNNER_NAME" "$GITHUB_SHA"
+          cargo --version
+          cargo clippy --version
+          rustc -vV
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: env.BUN_DIR != ''
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install the JS dependencies
+        if: env.BUN_DIR != ''
+        working-directory: ${{ env.BUN_DIR }}
+        run: bun install --frozen-lockfile
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
+      - name: Clippy
+        run: |
+          # shellcheck disable=SC2086 # an argument list
+          cargo clippy $CLIPPY_ARGS --locked --keep-going -- -D warnings
+      - name: Unit tests
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        run: |
+          # shellcheck disable=SC2086 # an argument list
+          cargo nextest run $NEXTEST_ARGS --locked --no-fail-fast
+      - name: Allow the sandbox's user namespace on a hosted runner
+        if: ${{ !cancelled() && runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        # Ubuntu 24.04's AppArmor denies unprivileged user namespaces, which bwrap --unshare-user needs
+        run: sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Unit tests in a sandbox
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          # .248 is shared: the tests see a read-only root, a private /tmp and /dev, a non-root user whose login shell
+          # is bash, a PTY and no physical rfkill
+          set -euo pipefail
+          sandbox=$(mktemp -d "$RUNNER_TEMP/ci-sandbox.XXXXXXXX")
+          bwrap=$(command -v bwrap || true)
+          if [[ -z $bwrap ]]; then
+            (cd "$sandbox" && apt-get download bubblewrap && dpkg-deb --extract ./*.deb extracted)
+            bwrap="$sandbox/extracted/usr/bin/bwrap"
+          fi
+          awk -F: -v uid="$(id -u)" 'BEGIN { OFS=FS } $3 == uid { $7="/bin/bash" } 1' /etc/passwd > "$sandbox/passwd"
+          work_parent=$(dirname "$GITHUB_WORKSPACE")
+          isolation=(
+            --unshare-user --ro-bind / /
+            --bind "$work_parent" "$work_parent"
+            --bind "$RUNNER_TEMP" "$RUNNER_TEMP"
+            --ro-bind "$sandbox/passwd" /etc/passwd
+            --proc /proc --dev /dev --tmpfs /tmp
+            # the runner's XDG_RUNTIME_DIR is under the read-only root; the tests use the private /tmp instead
+            --unsetenv XDG_RUNTIME_DIR
+            --chdir "$GITHUB_WORKSPACE"
+          )
+          "$bwrap" "${isolation[@]}" -- bash -euc '
+              test "$(id -u)" -ne 0
+              test "$(getent passwd "$(id -u)" | cut -d: -f7)" = /bin/bash
+              test -c /dev/ptmx
+              test ! -e /dev/rfkill
+              echo "Non-root passwd shell and PTY verified, physical rfkill absent."
+              # shellcheck disable=SC2086 # an argument list
+              cargo nextest run $NEXTEST_ARGS --locked --no-fail-fast
+            '
+      - name: Extra suite
+        if: ${{ !cancelled() && env.EXTRA_TESTS != '' }}
+        run: ${{ env.EXTRA_TESTS }}
+      - name: JS typecheck
+        if: ${{ !cancelled() && env.BUN_DIR != '' }}
+        working-directory: ${{ env.BUN_DIR }}
+        run: bun run typecheck
+      - name: JS tests
+        if: ${{ !cancelled() && env.BUN_DIR != '' }}
+        working-directory: ${{ env.BUN_DIR }}
+        run: bun test
