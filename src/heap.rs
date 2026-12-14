@@ -91,6 +91,8 @@ pub struct Heap<'heap> {
     rc_roots: Vec<usize>,
     /// Young collections since the last full collection
     young_since_full: usize,
+    /// The kind of the last collection
+    last: Option<CollectionKind>,
     /// Young collections in total
     young_collections: u64,
     /// Collections so far (allocation buffers use it to tell whether they are stale)
@@ -289,6 +291,16 @@ pub struct Stats {
     pub evacuated_bytes: usize,
 }
 
+/// The kind of a collection ([`Heap::last_collection`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CollectionKind {
+    Young,
+    /// Full (stop-the-world, or the end of concurrent marking)
+    Full,
+    /// [`Heap::collect_group`]
+    Group,
+}
+
 impl Heap<'_> {
     /// A new heap that collects with at most `threads` threads, with a brand of its own: everything made in it carries `'heap`, so nothing of it can be used
     /// with any other heap (checked at compile time). The heap is the outermost scope and lives for the closure.
@@ -328,6 +340,7 @@ impl<'heap> Heap<'heap> {
             black: Injector::new(),
             rc_roots: Vec::new(),
             young_since_full: 0,
+            last: None,
             young_collections: 0,
             collections: 0,
             blocks: SegVec::default(),
@@ -855,6 +868,11 @@ impl<'heap> Heap<'heap> {
         self.check_collect();
     }
 
+    /// The kind of the last collection; None before the first.
+    pub fn last_collection(&self) -> Option<CollectionKind> {
+        self.last
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             live: self.sweeper.live(),
@@ -929,7 +947,7 @@ impl<'heap> Heap<'heap> {
         let pool = self.pool.get_or_init(|| Pool::new(self.threads));
         let workers = pool.sized(self.blocks.len() + self.large.len());
         // While a promoted object is scanned, each of its edges is incremented (young objects' edges are counted from promotion on)
-        let mark = Marking::new(workers, epoch, &self.grey).counting(counting.then_some(parity));
+        let mark = Marking::new(workers, epoch, &self.grey).counting(counting.then_some(parity)).ephemerons(self.young_ephemerons());
         let moved = AtomicUsize::new(0);
         if mode == YoungEvacuation::Off {
             // SAFETY: &mut self ⇒ no mutators
@@ -1020,9 +1038,18 @@ impl<'heap> Heap<'heap> {
         *self.allocated.get_mut() = 0;
         *self.external_allocated.get_mut() = 0;
         *self.collect_armed.get_mut() = true;
-        self.collections += 1;
         self.young_collections += 1;
+        self.finished(CollectionKind::Young);
         self.young_since_full += 1;
+    }
+
+    /// Whether a young collection treats ephemeron keys as weak: yes, except while promoting into a cross-heap (kept strongly there, like keys in other heaps).
+    #[cfg_attr(not(crossheap), expect(clippy::unused_self, reason = "no cross-heap without crossheap"))]
+    fn young_ephemerons(&self) -> bool {
+        #[cfg(crossheap)]
+        return self.cross.is_none();
+        #[cfg(not(crossheap))]
+        true
     }
 
     /// Blocks in which objects were released in the background: recompute lines from the old objects still there (young objects' lines are marked by the young trace, dead ones reclaimed by sweeping).
@@ -1140,7 +1167,8 @@ impl<'heap> Heap<'heap> {
         }
         #[cfg(crossheap)]
         let crossing = Injector::new();
-        let mark = Marking::new(workers, epoch, &self.grey).counting(count);
+        // Ephemeron keys are weak only stop-the-world: concurrent marking (and the end of it) keeps them strongly
+        let mark = Marking::new(workers, epoch, &self.grey).counting(count).ephemerons(!concurrent);
         #[cfg(crossheap)]
         let mark = mark.crossing(self.cross.is_some().then_some(&crossing));
         let moved = AtomicUsize::new(0);
@@ -1212,7 +1240,13 @@ impl<'heap> Heap<'heap> {
         *self.allocated.get_mut() = 0;
         *self.external_allocated.get_mut() = 0;
         *self.collect_armed.get_mut() = true;
+        self.finished(CollectionKind::Full);
+    }
+
+    /// Count a finished collection.
+    fn finished(&mut self, kind: CollectionKind) {
         self.collections += 1;
+        self.last = Some(kind);
     }
 
     /// Fully collect several heaps together, reclaiming cycles across heaps (A's object points to B through a [`crate::Far`] and B's points back; in single collections each other's entries are roots).
@@ -1269,6 +1303,7 @@ impl<'heap> Heap<'heap> {
             // SAFETY: as above
             unsafe { h.handles.reap(epoch, *h.rc_parity.get_mut()) };
             h.end_full(epoch, (0, 0));
+            h.last = Some(CollectionKind::Group);
         }
         for h in heaps.iter() {
             h.sweep_concurrently();
@@ -1589,6 +1624,28 @@ impl<'heap> Scope<'heap, '_> {
     fn tlab(&self) -> &Tlab {
         // SAFETY: the allocation buffer is owned by the outermost scope and outlives every scope derived from it
         unsafe { self.tlab.as_ref() }
+    }
+
+    /// Heap statistics ([`Heap::stats`]): collections run only while no scope exists, so the numbers do not change under the scope.
+    pub fn stats(&self) -> Stats {
+        self.heap().stats()
+    }
+
+    /// The kind of the last collection ([`Heap::last_collection`]).
+    pub fn last_collection(&self) -> Option<CollectionKind> {
+        self.heap().last
+    }
+
+    /// Stick the object's reference count: from now on only tracing reclaims it. Call when storing it as an ephemeron key or value (see [`crate::Ephemerons`]):
+    /// release by count runs in the background and could not remove the entry first, and young collections do not trace old tables.
+    pub fn stick<T: Trace>(&self, gc: ScopeLocal<'heap, '_, T>) {
+        let header = gc.header();
+        #[cfg(crossheap)]
+        if Region::holds_fixed(header.addr()) {
+            return;
+        }
+        // SAFETY: a live object of this heap
+        unsafe { &*header }.rc_stick_once(self.heap().rc_parity.load(Ordering::Acquire));
     }
 
     /// Whether this scope falls within concurrent marking (write barrier and black allocation in effect).

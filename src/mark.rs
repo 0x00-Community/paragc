@@ -22,7 +22,7 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -68,6 +68,114 @@ pub unsafe trait Trace: Send + Sync {
     }
 }
 
+/// A table whose entries hold their keys weakly (ephemerons): an entry's value is reachable only while its key is reachable some other way.
+///
+/// The table's `Trace::trace` / `Trace::relocate` hands each entry's key to [`Tracer::weak_key`] / [`Tracer::weak_key_relocate`] and, when that returns true, the value to
+/// [`Tracer::weak_value`] / [`Tracer::weak_value_relocate`]. An entry left pending (false) is resolved later in the same pause: [`Ephemerons::live`] once its key turns out reachable,
+/// otherwise [`Ephemerons::dead`].
+///
+/// # Safety
+/// `live` and `dead` touch only the entry given. The table (the `table` pointer passed to `weak_key*`) stays valid and in place from that call until the pause ends,
+/// and the entry index keeps naming the same entry (no mutator runs in between: pending entries exist only in stop-the-world pauses).
+pub unsafe trait Ephemerons: Send + Sync {
+    /// Collector only, in the pause, single-threaded: the key of `entry` was reached after `weak_key*` returned false. Call [`Tracer::weak_key_relocate`] on the key again
+    /// (now true: it rewrites the key if it moved and sticks it) and [`Tracer::weak_value_relocate`] on the value.
+    fn live(&mut self, entry: u32, t: &mut Tracer<'_>);
+
+    /// Collector only, in the pause, single-threaded: the key of `entry` was not reached; remove the entry. Must not allocate in the heap; the key has not moved.
+    fn dead(&mut self, entry: u32);
+}
+
+/// A key or value of an ephemeron entry: the data address of the heap object it references, if any.
+///
+/// # Safety
+/// `data` returns the data address of a live object of the heap being collected (or of a cross-heap object), or None; `set_data` makes it reference `data` instead
+/// (the same object, moved). Objects of other private heaps must not be used.
+pub unsafe trait WeakEdge {
+    fn data(&self) -> Option<NonNull<u8>>;
+
+    /// Called only on keys, with the key's new address after it moved.
+    fn set_data(&mut self, data: NonNull<u8>);
+}
+
+// SAFETY: a ScopeLocal points at the data of a live object of its heap
+unsafe impl<T: Trace> WeakEdge for ScopeLocal<'_, '_, T> {
+    fn data(&self) -> Option<NonNull<u8>> {
+        NonNull::new(self.as_ptr().cast::<u8>().cast_mut())
+    }
+
+    fn set_data(&mut self, data: NonNull<u8>) {
+        // SAFETY: the same object, moved (WeakEdge)
+        *self = unsafe { ScopeLocal::from_data(data.as_ptr().cast()) };
+    }
+}
+
+// SAFETY: as for ScopeLocal; None references nothing
+unsafe impl<T: Trace> WeakEdge for Option<ScopeLocal<'_, '_, T>> {
+    fn data(&self) -> Option<NonNull<u8>> {
+        self.as_ref().and_then(WeakEdge::data)
+    }
+
+    fn set_data(&mut self, data: NonNull<u8>) {
+        if let Some(gc) = self {
+            gc.set_data(data);
+        }
+    }
+}
+
+/// How a marking treats ephemeron keys
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ephemeral {
+    /// Keys are ordinary edges (concurrent marking, group collections, release by count never gets here): conservative, entries never die
+    Strong,
+    /// Keys are weak: unreached keys leave their entry pending for the fixpoint after the round
+    Exact,
+}
+
+/// An ephemeron key as the tracer sees it
+enum Key {
+    /// Not reached yet: the entry is pending (or, releasing by count, nothing to do)
+    Pending,
+    /// Alive this collection; the new data address when it moved
+    Alive(Option<NonNull<u8>>),
+}
+
+/// The per-type functions of an [`Ephemerons`] table, kept with each pending entry
+struct EphemeronFns {
+    live: unsafe fn(NonNull<()>, u32, &mut Tracer<'_>),
+    dead: unsafe fn(NonNull<()>, u32),
+}
+
+/// SAFETY (caller): `table` is the `E` given to `weak_key*`, valid and not otherwise borrowed (see [`Ephemerons`])
+unsafe fn ephemeron_live<E: Ephemerons>(table: NonNull<()>, entry: u32, t: &mut Tracer<'_>) {
+    // SAFETY: see above
+    unsafe { table.cast::<E>().as_mut() }.live(entry, t);
+}
+
+/// SAFETY (caller): as [`ephemeron_live`]
+unsafe fn ephemeron_dead<E: Ephemerons>(table: NonNull<()>, entry: u32) {
+    // SAFETY: see above
+    unsafe { table.cast::<E>().as_mut() }.dead(entry);
+}
+
+struct FnsOf<E>(PhantomData<E>);
+
+impl<E: Ephemerons> FnsOf<E> {
+    const FNS: EphemeronFns = EphemeronFns { live: ephemeron_live::<E>, dead: ephemeron_dead::<E> };
+}
+
+/// An entry whose key was not reached when its table was traced
+struct Pending {
+    table: NonNull<()>,
+    entry: u32,
+    /// The key's header (unmarked, so not moved, when recorded): marked or forwarded later means reached
+    key: *const Header,
+    fns: &'static EphemeronFns,
+}
+
+// SAFETY: handed between collector threads of one pause; the table and key stay valid until the pause ends (see Ephemerons)
+unsafe impl Send for Pending {}
+
 /// A marking worker: marks objects and the lines they span, and pushes objects that need tracing onto its own work queue;
 /// during evacuation it also moves objects out of candidate blocks and rewrites edges to the new address.
 pub struct Tracer<'t> {
@@ -106,6 +214,10 @@ pub struct Tracer<'t> {
     /// The kind of edge being forwarded: from a cross-heap object, the target of a slot may stay private (a pinned slot), the target of a raw pointer may not
     #[cfg(crossheap)]
     edge: EdgeKind,
+    /// How ephemeron keys are treated
+    ephemeral: Ephemeral,
+    /// Ephemeron entries whose key was not reached yet (exact mode)
+    pending: Vec<Pending>,
 }
 
 /// See [`Tracer::edge`]
@@ -175,6 +287,86 @@ impl Tracer<'_> {
     #[cfg(crossheap)]
     pub fn answer<T: crate::Shared>(&mut self) {
         self.answer = self.promoter.map(Promoter::type_of::<T>);
+    }
+
+    /// An ephemeron key, from `E::trace` (see [`Ephemerons`]). True: the key is alive this collection (reached already, old in a young collection, not in this heap,
+    /// or kept strongly by a concurrent marking or group collection), and its count is stuck: trace the value now with [`Tracer::weak_value`].
+    /// False: the entry is pending, resolved later in this pause through `E::live` / `E::dead` (or, when releasing by count, nothing to do).
+    pub fn weak_key<E: Ephemerons, K: WeakEdge>(&mut self, table: NonNull<E>, entry: u32, key: &K) -> bool {
+        matches!(self.ephemeron_key::<E>(table, entry, key.data(), false), Key::Alive(_))
+    }
+
+    /// As [`Tracer::weak_key`], from `E::relocate` (and `E::live`): on true the key is rewritten to its moved address.
+    pub fn weak_key_relocate<E: Ephemerons, K: WeakEdge>(&mut self, table: NonNull<E>, entry: u32, key: &mut K) -> bool {
+        match self.ephemeron_key::<E>(table, entry, key.data(), true) {
+            Key::Alive(Some(moved)) => {
+                key.set_data(moved);
+                true
+            }
+            Key::Alive(None) => true,
+            Key::Pending => false,
+        }
+    }
+
+    /// The value of an entry whose key is alive: its count is stuck, then it is traced as an ordinary edge.
+    pub fn weak_value<V: WeakEdge + Trace>(&mut self, value: &V) {
+        if self.decs.is_some() {
+            return;
+        }
+        self.stick_data(value.data());
+        value.trace(self);
+    }
+
+    /// As [`Tracer::weak_value`], from `E::relocate` (and `E::live`).
+    pub fn weak_value_relocate<V: WeakEdge + Trace>(&mut self, value: &mut V) {
+        if self.decs.is_some() {
+            return;
+        }
+        self.stick_data(value.data());
+        value.relocate(self);
+    }
+
+    /// Stick the count of the object at `data` (when counting: weakly held objects are left to tracing, as release by count could not clear the weak references first).
+    fn stick_data(&self, data: Option<NonNull<u8>>) {
+        if let (Some(parity), Some(data)) = (self.count, data) {
+            let header = Header::of(data.as_ptr());
+            #[cfg(crossheap)]
+            if Region::holds_fixed(header.addr()) {
+                return;
+            }
+            // SAFETY: a live object of this heap (WeakEdge)
+            unsafe { &*header }.rc_stick_once(parity);
+        }
+    }
+
+    /// The key of an entry (`relocate`: a moved key's new address is returned).
+    fn ephemeron_key<E: Ephemerons>(&mut self, table: NonNull<E>, entry: u32, data: Option<NonNull<u8>>, relocate: bool) -> Key {
+        if self.decs.is_some() {
+            return Key::Pending;
+        }
+        let Some(data) = data else { return Key::Alive(None) };
+        let header = Header::of(data.as_ptr());
+        #[cfg(crossheap)]
+        if self.crossed(header) {
+            return Key::Alive(None);
+        }
+        let now = match self.ephemeral {
+            // An ordinary edge; a read-only trace never moves (no evacuation in those collections, and a key marked in place stays where it is)
+            Ephemeral::Strong if relocate => self.forward(header, false),
+            Ephemeral::Strong => {
+                self.visit(header, false);
+                header
+            }
+            Ephemeral::Exact => {
+                let Some(now) = Header::survivor(header, self.epoch) else {
+                    self.pending.push(Pending { table: table.cast(), entry, key: header, fns: &FnsOf::<E>::FNS });
+                    return Key::Pending;
+                };
+                now
+            }
+        };
+        self.stick_data(NonNull::new(Header::data(now)));
+        Key::Alive((relocate && !core::ptr::eq(now, header)).then(|| NonNull::new(Header::data(now)).expect("a moved object has an address")))
     }
 }
 
@@ -322,6 +514,8 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             pins: None,
             #[cfg(crossheap)]
             edge: EdgeKind::Pointer,
+            ephemeral: Ephemeral::Strong,
+            pending: Vec::new(),
         }
     }
 
@@ -724,6 +918,11 @@ impl<'g> Crew<'g> {
         unsafe { *self.locals[me].get() = Some(local) };
     }
 
+    /// Before another round with the same crew (every local queue put back): nobody is idle yet.
+    pub fn reset(&self) {
+        self.idle.store(0, Ordering::Release);
+    }
+
     /// One worker alone (no other worker of this crew has started): pop its own queue and take from the grey queue, scanning at most `budget` items.
     /// True once both are empty (marking is done), false when the budget runs out with work left (all of it still in `local` or the grey queue).
     pub fn solo(&self, local: &Worker<usize>, budget: usize, mut scan: impl FnMut(usize)) -> bool {
@@ -826,6 +1025,10 @@ pub struct Marking<'g> {
     /// Promoting: objects of cross-heap handle entries not yet promoted; worker 0 forwards them like roots
     #[cfg(crossheap)]
     handle_roots: &'g [*const Header],
+    /// How ephemeron keys are treated
+    ephemeral: Ephemeral,
+    /// Pending ephemeron entries handed back by each worker id at the end of a round
+    pending: Vec<CachePadded<UnsafeCell<Vec<Pending>>>>,
 }
 
 // SAFETY: each worker id's copy buffer is taken by one thread only (ids are distinct); the rest is thread safe
@@ -851,7 +1054,16 @@ impl<'g> Marking<'g> {
             pins: None,
             #[cfg(crossheap)]
             handle_roots: &[],
+            ephemeral: Ephemeral::Strong,
+            pending: (0..workers).map(|_| CachePadded::new(UnsafeCell::new(Vec::new()))).collect(),
         }
+    }
+
+    /// Ephemeron keys are weak (stop-the-world full and young collections): after marking, a fixpoint resolves the entries left pending ([`Marking::run`]).
+    /// Otherwise they are ordinary edges.
+    pub fn ephemerons(mut self, exact: bool) -> Self {
+        self.ephemeral = if exact { Ephemeral::Exact } else { Ephemeral::Strong };
+        self
     }
 
     /// Objects of cross-heap handle entries still private: roots of this young collection, forwarded (promoted) like the handle table's entries.
@@ -942,64 +1154,135 @@ impl<'g> Marking<'g> {
         }
     }
 
-    /// Mark from the grey queue until every worker is idle.
+    /// Mark from the grey queue until every worker is idle; then, when ephemeron keys are weak, resolve the pending entries until a pass reaches no new key.
     ///
     /// The calling thread first marks alone (see [`Marking::solo`]); the other workers are woken only if work is left after [`SOLO_BUDGET`] items.
     pub fn run(&self, pool: &Pool) {
+        self.round(pool, false);
+        if self.ephemeral == Ephemeral::Exact {
+            self.fixpoint(pool);
+        }
+    }
+
+    /// One marking round. `again`: a later round of the same collection (the roots were relocated by the first).
+    fn round(&self, pool: &Pool, again: bool) {
+        self.crew.reset();
         // Cross-heap promotion and crossing reports keep their own per-worker state: those collections keep the plain parallel round
         #[cfg(crossheap)]
         let plain = self.promote.is_some() || self.crossing.is_some() || self.pins.is_some();
         #[cfg(not(crossheap))]
         let plain = false;
-        let rooted = self.crew.len() > 1 && !plain;
-        if rooted && self.solo() {
+        let alone = self.crew.len() > 1 && !plain;
+        if alone && self.solo(again) {
             return;
         }
-        pool.run(self.crew.len(), |me| self.work(me, rooted));
+        pool.run(self.crew.len(), |me| self.work(me, alone || again));
     }
 
-    /// Worker 0 alone on the calling thread: relocate the roots, then mark until the queues are empty (true: marking is done without waking anyone, which for a
-    /// small collection costs more than the marking itself) or [`SOLO_BUDGET`] items were scanned (false: worker 0's queue and copy buffer are put back, and the
-    /// round that follows continues from them with every worker).
-    fn solo(&self) -> bool {
+    /// Ephemerons after a round: entries whose key got reached are made live (key and value traced on worker 0's queue and copy buffer, as in [`Marking::solo`]) and another
+    /// round marks from their values; a pass that reaches no key ends it, and the entries still pending are dead.
+    fn fixpoint(&self, pool: &Pool) {
+        loop {
+            let mut pending = Vec::new();
+            for cell in &self.pending {
+                // SAFETY: the round is over, so no worker holds its cell; the calling thread is the only one left
+                pending.append(unsafe { &mut *cell.get() });
+            }
+            if pending.is_empty() {
+                return;
+            }
+            let (live, dead): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| Header::survivor(p.key, self.epoch).is_some());
+            if live.is_empty() {
+                for p in dead {
+                    // SAFETY: the table of a pending entry is valid until the pause ends, and only this thread touches it now (see Ephemerons)
+                    unsafe { (p.fns.dead)(p.table, p.entry) };
+                }
+                return;
+            }
+            let local = self.crew.take(0);
+            // SAFETY: worker id 0's copy buffer, on the calling thread, between rounds
+            let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
+            let found = {
+                let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
+                t.ephemeral = self.ephemeral;
+                for p in live {
+                    // SAFETY: as above
+                    unsafe { (p.fns.live)(p.table, p.entry, &mut t) };
+                }
+                core::mem::take(&mut t.pending)
+            };
+            // SAFETY: as above
+            let cell = unsafe { &mut *self.pending[0].get() };
+            cell.extend(dead);
+            cell.extend(found);
+            self.put_back(0, local, copier);
+            self.round(pool, true);
+        }
+    }
+
+    /// Give worker `me`'s queue and copy buffer back for the next round. Only on the thread that took them, before that round is published.
+    fn put_back(&self, me: usize, local: Worker<usize>, copier: Option<Copier>) {
+        self.crew.put(me, local);
+        if let Some(c) = self.copiers.get(me) {
+            // SAFETY: see above
+            unsafe { *c.get() = copier };
+        }
+    }
+
+    /// Hand a worker's pending ephemeron entries back (on its own thread, at the end of its round).
+    fn hand_back(&self, me: usize, t: &mut Tracer<'_>) {
+        if !t.pending.is_empty() {
+            // SAFETY: worker id me's cell, touched only by that worker's thread during a round
+            unsafe { &mut *self.pending[me].get() }.append(&mut t.pending);
+        }
+    }
+
+    /// Worker 0 alone on the calling thread: relocate the roots (first round only), then mark until the queues are empty (true: marking is done without waking anyone, which for a
+    /// small collection costs more than the marking itself) or [`SOLO_BUDGET`] items were scanned (false: the round that follows continues from worker 0's queue with every worker).
+    /// Either way worker 0's queue and copy buffer are put back.
+    fn solo(&self, again: bool) -> bool {
         let local = self.crew.take(0);
         // SAFETY: as in work: worker id 0's copy buffer, on the calling thread, before any other worker starts
         let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
         let done = {
             // Counting as in the parallel round (atomic increments): the info word is shared with other bits
             let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
-            self.relocate_roots(&mut t);
-            self.crew.solo(&local, SOLO_BUDGET, |item| t.scan(item))
-        };
-        if !done {
-            self.crew.put(0, local);
-            if let Some(c) = self.copiers.first() {
-                // SAFETY: as above; the round that takes it again has not been published yet
-                unsafe { *c.get() = copier };
+            t.ephemeral = self.ephemeral;
+            if !again {
+                self.relocate_roots(&mut t);
             }
-        }
+            let done = self.crew.solo(&local, SOLO_BUDGET, |item| t.scan(item));
+            self.hand_back(0, &mut t);
+            done
+        };
+        self.put_back(0, local, copier);
         done
     }
 
-    /// `rooted`: worker 0 already relocated the roots (in [`Marking::solo`]).
+    /// `rooted`: worker 0 already relocated the roots (in [`Marking::solo`], or in the first round).
     fn work(&self, me: usize, rooted: bool) {
         let local = self.crew.take(me);
-        // SAFETY: copy buffers are also taken once per worker id, only on that worker's thread
+        // SAFETY: copy buffers are also taken once per worker id per round, only on that worker's thread
         let mut copier = self.copiers.get(me).and_then(|c| unsafe { (*c.get()).take() });
         #[cfg(crossheap)]
         let promoter = self.promote.map(Promoter::new);
-        // With a single worker nobody else changes counts (mutators do not touch counts, and the decrement queue is empty now)
-        let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log).grouping(self.group);
-        #[cfg(crossheap)]
         {
-            t.promoter = promoter.as_ref();
-            t.crossing = self.crossing;
-            t.pins = self.pins;
+            // With a single worker nobody else changes counts (mutators do not touch counts, and the decrement queue is empty now)
+            let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log).grouping(self.group);
+            t.ephemeral = self.ephemeral;
+            #[cfg(crossheap)]
+            {
+                t.promoter = promoter.as_ref();
+                t.crossing = self.crossing;
+                t.pins = self.pins;
+            }
+            if me == 0 && !rooted {
+                self.relocate_roots(&mut t);
+            }
+            self.crew.drain(me, &local, |item| t.scan(item));
+            self.hand_back(me, &mut t);
         }
-        if me == 0 && !rooted {
-            self.relocate_roots(&mut t);
-        }
-        self.crew.drain(me, &local, |item| t.scan(item));
+        self.put_back(me, local, copier);
     }
 
     /// Worker 0's part before marking: forward the roots (and in young evacuation the handle entries and remembered slots) to their moved addresses.
