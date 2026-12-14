@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use paragc::{Far, ScopeLocal, Heap, ScopeGlobal, Slot, Trace, Tracer, Weak, YoungEvacuation, brand};
+use paragc::{Far, Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, Weak, YoungEvacuation, brand};
 
 /// Collector threads per heap; 2 under Miri
 const THREADS: NonZeroUsize = NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
@@ -291,9 +291,7 @@ fn weak_churn_while_marking_concurrently() {
         });
         made += THREADS_M * count(PER_ROUND);
         // Concurrent marking finished: objects made during marking are black and survive this round; every weak reference not cleared upgrades to its value
-        let check = |heap: &Heap<'static>| -> usize {
-            heap.scope_shared(|m| weak.iter().flatten().filter(|(value, w)| m.upgrade(w).inspect(|x| assert_eq!(x.value, *value)).is_some()).count())
-        };
+        let check = |heap: &Heap<'static>| -> usize { heap.scope_shared(|m| weak.iter().flatten().filter(|(value, w)| m.upgrade(w).inspect(|x| assert_eq!(x.value, *value)).is_some()).count()) };
         heap.collect();
         check(&heap);
         // One more stop-the-world collection: only the attached ones remain

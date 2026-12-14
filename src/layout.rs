@@ -159,11 +159,7 @@ impl core::ops::Deref for Header {
 impl Header {
     /// `mark`: the initial mark epoch.
     pub fn new<T: Trace>(bytes: usize, large: bool, mark: u32) -> Self {
-        Self {
-            core: Core::new(bytes, large, mark),
-            visit: Self::visit_as::<T>,
-            drop: needs_drop::<T>().then_some(Self::drop_as::<T> as unsafe fn(*mut u8)),
-        }
+        Self { core: Core::new(bytes, large, mark), visit: Self::visit_as::<T>, drop: needs_drop::<T>().then_some(Self::drop_as::<T> as unsafe fn(*mut u8)) }
     }
 
     /// A shareable object (its type is also [`crate::Shared`]): when a private heap with a cross-heap attached runs a young collection, it is promoted into the [`crate::CrossHeap`].
@@ -355,11 +351,7 @@ impl Header {
     pub fn survivor(this: *const Self, epoch: u32) -> Option<*const Self> {
         // SAFETY: the caller passes a header of this heap that has not been swept yet
         let h = unsafe { &*this };
-        if h.is_forwarded() {
-            Some(h.forwardee())
-        } else {
-            h.is_marked(epoch).then_some(this)
-        }
+        if h.is_forwarded() { Some(h.forwardee()) } else { h.is_marked(epoch).then_some(this) }
     }
 
     pub fn forwardee(&self) -> *const Self {

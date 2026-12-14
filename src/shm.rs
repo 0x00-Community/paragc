@@ -297,13 +297,7 @@ impl FileHeader {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a paragc public heap, or a different layout version"));
         }
         let heap = usize::try_from(u64_at(offset_of!(Super, heap))).ok().filter(|&k| k < WINDOWS).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "heap number beyond the window count"))?;
-        Ok(Self {
-            heap,
-            incarnation: u64_at(offset_of!(Super, incarnation)),
-            dead: u32_at(offset_of!(Super, dead)) != 0,
-            persist: u32_at(offset_of!(Super, persist)) != 0,
-            owner: Process { pid: u32_at(offset_of!(Super, owner_pid)), start: u64_at(offset_of!(Super, owner_start)) },
-        })
+        Ok(Self { heap, incarnation: u64_at(offset_of!(Super, incarnation)), dead: u32_at(offset_of!(Super, dead)) != 0, persist: u32_at(offset_of!(Super, persist)) != 0, owner: Process { pid: u32_at(offset_of!(Super, owner_pid)), start: u64_at(offset_of!(Super, owner_start)) } })
     }
 
     /// This heap is dead: marked dead, or the owner is gone without persist.
@@ -475,8 +469,6 @@ impl<'d> Registry<'d> {
 }
 
 const _: () = assert!(WINDOWS <= u64::BITS as usize, "the window bitmap is one u64");
-
-
 
 pub struct Space {
     region: Region,

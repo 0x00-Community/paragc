@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use paragc::{GroupMember, Far, ScopeLocal, Heap, ScopeGlobal, Slot, Trace, Tracer, YoungEvacuation, brand};
+use paragc::{Far, GroupMember, Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, YoungEvacuation, brand};
 
 /// Collector threads per heap (fewer under Miri)
 const THREADS: NonZeroUsize = NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap();

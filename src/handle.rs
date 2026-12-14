@@ -20,22 +20,21 @@
 //!
 //! Public heap objects may be read by other processes and collected by processes that do not know the type, so: headers hold no code, only a type number; collection finds edges through the pointer maps in the type table;
 //! objects may not have destructors; pointers are stored as "offsets from the start of the public region", so the same value points at the same object in every process.
-use core::fmt;
 use core::cell::{Cell, UnsafeCell};
+use core::fmt;
 use core::marker::PhantomData;
 #[cfg(crossheap)]
-use core::num::{NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8};
+use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64};
 use core::ops::Deref;
 use core::ptr::{NonNull, null_mut};
-use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 #[cfg(crossheap)]
-use core::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicU16, AtomicU32, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicU8, AtomicU16, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::{Heap, Scope, Trace, Tracer};
-use crate::heap::{HeapInternal, ScopeInternal};
 #[cfg(crossheap)]
-use crate::heap::{Inner, CrossHeap, CrossHeapInternal, CrossHeapScope, CrossHeapScopeInternal};
+use crate::heap::{CrossHeap, CrossHeapInternal, CrossHeapScope, CrossHeapScopeInternal, Inner};
+use crate::heap::{HeapInternal, ScopeInternal};
 use crate::layout::Header;
 #[cfg(crossheap)]
 use crate::layout::{GRANULE, PHeader};
@@ -43,6 +42,7 @@ use crate::mark::TracerInternal;
 #[cfg(crossheap)]
 use crate::shm::{REGION, Region};
 use crate::sync::{PushList, SegVec};
+use crate::{Heap, Scope, Trace, Tracer};
 
 /// Brand: `'scope` is invariant, so a `ScopeLocal` cannot escape the [`crate::Heap::scope`] closure.
 pub type Invariant<'scope> = PhantomData<Cell<&'scope ()>>;
@@ -1130,11 +1130,7 @@ macro_rules! shared_leaf {
 }
 
 #[cfg(crossheap)]
-shared_leaf!(
-    (), bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64,
-    NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64,
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicI8, AtomicI16, AtomicI32, AtomicI64,
-);
+shared_leaf!((), bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicI8, AtomicI16, AtomicI32, AtomicI64,);
 
 // SAFETY: no value
 #[cfg(crossheap)]
@@ -1182,7 +1178,6 @@ impl<T> Copy for CrossHeapLocal<'_, '_, T> {}
 
 #[cfg(crossheap)]
 impl<'scope, T> CrossHeapLocal<'_, 'scope, T> {
-
     pub fn as_ptr(self) -> *const T {
         self.ptr.as_ptr()
     }
@@ -1196,7 +1191,6 @@ impl<'scope, T> CrossHeapLocal<'_, 'scope, T> {
     pub fn ptr_eq(a: Self, b: Self) -> bool {
         a.ptr == b.ptr
     }
-
 }
 
 /// Operations for this crate only: the trait lives in a private module and is not exported, so it is unreachable outside the crate.
@@ -1221,7 +1215,6 @@ impl<T> CrossHeapLocalInternal for CrossHeapLocal<'_, '_, T> {
         (addr - Region::base_of(addr)) as u64
     }
 }
-
 
 #[cfg(crossheap)]
 impl<T> Deref for CrossHeapLocal<'_, '_, T> {
@@ -1295,10 +1288,7 @@ impl<'xheap, 'scope, T> CrossHeapSlot<'xheap, 'scope, T> {
 
     /// Swap in `new` only if the slot holds `current`; on failure returns the slot's value.
     pub fn compare_exchange(&self, m: &CrossHeapScope<'xheap, '_>, current: Option<CrossHeapLocal<'xheap, 'scope, T>>, new: Option<CrossHeapLocal<'xheap, 'scope, T>>) -> Result<Option<CrossHeapLocal<'xheap, 'scope, T>>, Option<CrossHeapLocal<'xheap, 'scope, T>>> {
-        self.off
-            .compare_exchange(Self::raw(current), Self::raw(new), Ordering::AcqRel, Ordering::Acquire)
-            .map(|o| Self::wrap(m, o))
-            .map_err(|o| Self::wrap(m, o))
+        self.off.compare_exchange(Self::raw(current), Self::raw(new), Ordering::AcqRel, Ordering::Acquire).map(|o| Self::wrap(m, o)).map_err(|o| Self::wrap(m, o))
     }
 }
 
@@ -1635,7 +1625,6 @@ unsafe impl<B: CrossHeapBrand> Sync for CrossHeapGlobal<'_, B> {}
 
 #[cfg(crossheap)]
 impl<'xheap, B: CrossHeapBrand> CrossHeapGlobal<'xheap, B> {
-
     /// The target object; `m` must be the target heap's mutator.
     pub fn get<'s>(&self, m: &'s CrossHeapScope<'xheap, '_>) -> CrossHeapLocal<'xheap, 's, B::Of<'xheap, 's>> {
         assert!(m.is(&self.heap), "this CrossHeapGlobal does not point into this heap");
@@ -1677,7 +1666,6 @@ impl<B: CrossHeapBrand> CrossHeapGlobalInternal for CrossHeapGlobal<'_, B> {
         Self { heap, entry, data, _brand: PhantomData }
     }
 }
-
 
 #[cfg(crossheap)]
 impl<B: CrossHeapBrand> Drop for CrossHeapGlobal<'_, B> {

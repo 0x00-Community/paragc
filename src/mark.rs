@@ -21,30 +21,30 @@
 //! edges into another heap of the group go to that heap (marked with its epoch) and are reported to `found` (to rebuild cross-heap registrations later); edges leaving the group are not followed.
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::num::{NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize};
+use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::{Backoff, CachePadded};
 
-use crate::{ScopeLocal, Handle, HandleSlot, Slot, WordSlot};
-use crate::handle::{ScopeLocalInternal, HandleInternal, RawSlot, RootTable, SlotInternal, WordSlotInternal};
 #[cfg(crossheap)]
 use crate::handle::{EDGE_KINDS, FAR_EDGE, HANDLE_EDGE, PTR_EDGE, WORD_EDGE, word_pointer};
+use crate::handle::{HandleInternal, RawSlot, RootTable, ScopeLocalInternal, SlotInternal, WordSlotInternal};
 #[cfg(crossheap)]
 use crate::heap::{Inner, Promoter};
 #[cfg(crossheap)]
-use crate::shm::Region;
-use crate::layout::{Block, Claim, Header, Pages};
-#[cfg(crossheap)]
 #[cfg(crossheap)]
 use crate::layout::PHeader;
+use crate::layout::{Block, Claim, Header, Pages};
+#[cfg(crossheap)]
+use crate::shm::Region;
 #[cfg(crossheap)]
 use crate::shm::WINDOWS;
 use crate::sync::{Pool, SegVec};
+use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 
 /// A type that can live in the heap. Generate it with `#[derive(Trace)]`; do not write it by hand.
 ///
@@ -121,7 +121,6 @@ enum EdgeKind {
 const PROMOTED_ITEM: usize = 1;
 
 impl Tracer<'_> {
-
     fn inc(&self, header: *const Header) {
         #[cfg(crossheap)]
         if Region::holds_fixed(header.addr()) {
@@ -177,7 +176,6 @@ impl Tracer<'_> {
     pub fn answer<T: crate::Shared>(&mut self) {
         self.answer = self.promoter.map(Promoter::type_of::<T>);
     }
-
 }
 
 #[cfg(crossheap)]
@@ -501,7 +499,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 }
 
-
 // SAFETY: a ScopeLocal is itself an edge
 unsafe impl<T: Trace> Trace for ScopeLocal<'_, '_, T> {
     fn trace(&self, t: &mut Tracer<'_>) {
@@ -539,10 +536,7 @@ unsafe impl Trace for WordSlot<'_, '_> {
 unsafe impl<T: Trace> Trace for Handle<'_, '_, T> {
     fn trace(&self, t: &mut Tracer<'_>) {
         #[cfg(crossheap)]
-        assert!(
-            !t.in_shared || Region::holds_fixed(HandleInternal::entry_addr(*self)),
-            "a cross-heap object holds a handle from the private handle table (allocate the handle object with Scope::alloc_shared_handle)"
-        );
+        assert!(!t.in_shared || Region::holds_fixed(HandleInternal::entry_addr(*self)), "a cross-heap object holds a handle from the private handle table (allocate the handle object with Scope::alloc_shared_handle)");
         t.handle(HandleInternal::header(*self), T::NO_EDGES);
     }
 
@@ -576,9 +570,47 @@ macro_rules! leaf {
 }
 
 leaf!(
-    (), bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, String, str, Duration,
-    NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize, NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize,
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize,
+    (),
+    bool,
+    char,
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    f32,
+    f64,
+    String,
+    str,
+    Duration,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroUsize,
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroIsize,
+    AtomicBool,
+    AtomicU8,
+    AtomicU16,
+    AtomicU32,
+    AtomicU64,
+    AtomicUsize,
+    AtomicI8,
+    AtomicI16,
+    AtomicI32,
+    AtomicI64,
+    AtomicIsize,
 );
 
 // SAFETY: no value
@@ -686,6 +718,34 @@ impl<'g> Crew<'g> {
         unsafe { (*self.locals[me].get()).take() }.expect("each worker id takes its local queue once")
     }
 
+    /// Give worker `me`'s local queue back (taken by [`Crew::take`]) for that id's next taker. Only before the round that takes it again starts.
+    pub fn put(&self, me: usize, local: Worker<usize>) {
+        // SAFETY: called on the thread that took it, before the round that takes it again is published (publishing orders this write before the taker)
+        unsafe { *self.locals[me].get() = Some(local) };
+    }
+
+    /// One worker alone (no other worker of this crew has started): pop its own queue and take from the grey queue, scanning at most `budget` items.
+    /// True once both are empty (marking is done), false when the budget runs out with work left (all of it still in `local` or the grey queue).
+    pub fn solo(&self, local: &Worker<usize>, budget: usize, mut scan: impl FnMut(usize)) -> bool {
+        let mut left = budget;
+        loop {
+            let item = match local.pop() {
+                Some(item) => item,
+                None => match self.grey.steal_batch_and_pop(local) {
+                    Steal::Success(item) => item,
+                    Steal::Empty => return true,
+                    Steal::Retry => continue,
+                },
+            };
+            if left == 0 {
+                local.push(item);
+                return false;
+            }
+            left -= 1;
+            scan(item);
+        }
+    }
+
     /// Worker `me` works until every worker is idle: pop its own first, steal when empty, and go idle to wait for the others when there is nothing to steal.
     pub fn drain(&self, me: usize, local: &Worker<usize>, mut scan: impl FnMut(usize)) {
         loop {
@@ -723,9 +783,7 @@ impl<'g> Crew<'g> {
     fn steal(&self, me: usize, local: &Worker<usize>) -> Option<usize> {
         let n = self.stealers.len();
         loop {
-            let found = core::iter::once(self.grey.steal_batch_and_pop(local))
-                .chain((1..n).map(|k| self.stealers[(me + k) % n].steal_batch_and_pop(local)))
-                .collect::<Steal<usize>>();
+            let found = core::iter::once(self.grey.steal_batch_and_pop(local)).chain((1..n).map(|k| self.stealers[(me + k) % n].steal_batch_and_pop(local))).collect::<Steal<usize>>();
             match found {
                 Steal::Success(item) => return Some(item),
                 Steal::Empty => return None,
@@ -734,6 +792,10 @@ impl<'g> Crew<'g> {
         }
     }
 }
+
+/// Items the calling thread marks alone before waking the other collector threads (see [`Marking::run`]): about the cost of waking them and agreeing that
+/// everyone is idle again
+pub const SOLO_BUDGET: usize = 1 << 12;
 
 pub struct Marking<'g> {
     crew: Crew<'g>,
@@ -881,11 +943,46 @@ impl<'g> Marking<'g> {
     }
 
     /// Mark from the grey queue until every worker is idle.
+    ///
+    /// The calling thread first marks alone (see [`Marking::solo`]); the other workers are woken only if work is left after [`SOLO_BUDGET`] items.
     pub fn run(&self, pool: &Pool) {
-        pool.run(self.crew.len(), |me| self.work(me));
+        // Cross-heap promotion and crossing reports keep their own per-worker state: those collections keep the plain parallel round
+        #[cfg(crossheap)]
+        let plain = self.promote.is_some() || self.crossing.is_some() || self.pins.is_some();
+        #[cfg(not(crossheap))]
+        let plain = false;
+        let rooted = self.crew.len() > 1 && !plain;
+        if rooted && self.solo() {
+            return;
+        }
+        pool.run(self.crew.len(), |me| self.work(me, rooted));
     }
 
-    fn work(&self, me: usize) {
+    /// Worker 0 alone on the calling thread: relocate the roots, then mark until the queues are empty (true: marking is done without waking anyone, which for a
+    /// small collection costs more than the marking itself) or [`SOLO_BUDGET`] items were scanned (false: worker 0's queue and copy buffer are put back, and the
+    /// round that follows continues from them with every worker).
+    fn solo(&self) -> bool {
+        let local = self.crew.take(0);
+        // SAFETY: as in work: worker id 0's copy buffer, on the calling thread, before any other worker starts
+        let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
+        let done = {
+            // Counting as in the parallel round (atomic increments): the info word is shared with other bits
+            let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
+            self.relocate_roots(&mut t);
+            self.crew.solo(&local, SOLO_BUDGET, |item| t.scan(item))
+        };
+        if !done {
+            self.crew.put(0, local);
+            if let Some(c) = self.copiers.first() {
+                // SAFETY: as above; the round that takes it again has not been published yet
+                unsafe { *c.get() = copier };
+            }
+        }
+        done
+    }
+
+    /// `rooted`: worker 0 already relocated the roots (in [`Marking::solo`]).
+    fn work(&self, me: usize, rooted: bool) {
         let local = self.crew.take(me);
         // SAFETY: copy buffers are also taken once per worker id, only on that worker's thread
         let mut copier = self.copiers.get(me).and_then(|c| unsafe { (*c.get()).take() });
@@ -899,9 +996,15 @@ impl<'g> Marking<'g> {
             t.crossing = self.crossing;
             t.pins = self.pins;
         }
-        if me == 0
-            && let Some(roots) = self.roots
-        {
+        if me == 0 && !rooted {
+            self.relocate_roots(&mut t);
+        }
+        self.crew.drain(me, &local, |item| t.scan(item));
+    }
+
+    /// Worker 0's part before marking: forward the roots (and in young evacuation the handle entries and remembered slots) to their moved addresses.
+    fn relocate_roots(&self, t: &mut Tracer<'_>) {
+        if let Some(roots) = self.roots {
             roots.relocate(|h| t.forward(h, false));
             if let Some(handles) = self.handles {
                 for entry in handles.entries() {
@@ -934,7 +1037,6 @@ impl<'g> Marking<'g> {
                 }
             }
         }
-        self.crew.drain(me, &local, |item| t.scan(item));
     }
 }
 
@@ -1070,13 +1172,7 @@ impl<'h> Marker<'h> {
         for (m, member) in members.iter().enumerate() {
             by_heap[member.heap.index()] = Some(m);
         }
-        Self {
-            members,
-            by_heap,
-            found,
-            private: None,
-            crew: Crew::new(workers, grey),
-        }
+        Self { members, by_heap, found, private: None, crew: Crew::new(workers, grey) }
     }
 
     /// Report slots pointing at private heap objects to `private`.

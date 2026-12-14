@@ -1,0 +1,3 @@
+# The code is written to long lines: format to its width instead of rewrapping it
+max_width = 300
+use_small_heuristics = "Max"
