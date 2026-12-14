@@ -5,7 +5,8 @@ name: release
 # crates.io, nothing else: no GitHub releases, no binaries. The tag names the version committed in the workspace:
 # bump it on the branch, then tag that commit. Every release is a final one: no alpha/beta/rc tags or versions
 # (crates.sh refuses them, also on a manual run); a ces line's vX.Y.Z-ces.N is the only suffix.
-# `check` runs the guards of scripts/release/crates.sh and packages and verify-builds the crates, without a token.
+# `check` first waits for CI to pass on the tagged commit (.github/ci/ci-green.sh), then runs the guards of
+# scripts/release/crates.sh and packages and verify-builds the crates, without a token.
 # `publish`, the only job that may get one, gets a short-lived token through crates.io trusted publishing in the
 # environment crates-io (whose deployment policy admits only release tags), publishes the crates crates.io lacks
 # and compares what crates.io serves with them. Versions already published are skipped, so a failed run is
@@ -44,13 +45,23 @@ env:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # up to 150 minutes waiting for CI, then the checks
+    timeout-minutes: 270
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - name: CI passed on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          RERUN="gh workflow run $(basename "${GITHUB_WORKFLOW_REF%@*}") --ref $GITHUB_REF_NAME" bash .github/ci/ci-green.sh
       - name: Install the Linux build libraries
         if: env.APT_PACKAGES != ''
         run: |
