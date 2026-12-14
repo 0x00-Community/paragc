@@ -309,6 +309,20 @@ impl Core {
         self.info.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| Some((word & !(RC_MASK | PARITY_BIT)) | parity | RC_MASK)).ok();
     }
 
+    /// The count is stuck with this parity (see [`Core::rc_stick`]): sticking it again would change nothing.
+    pub fn rc_stuck(&self, parity: bool) -> bool {
+        let parity = if parity { PARITY_BIT } else { 0 };
+        let word = self.info.load(Ordering::Relaxed);
+        word & PARITY_BIT == parity && word & RC_MASK == RC_MASK
+    }
+
+    /// Stick the count unless it is already stuck with this parity (a plain read first: sticking takes a locked read-modify-write).
+    pub fn rc_stick_once(&self, parity: bool) {
+        if !self.rc_stuck(parity) {
+            self.rc_stick(parity);
+        }
+    }
+
     /// Already moved (not finalized and not counted live when sweeping).
     pub fn is_forwarded(&self) -> bool {
         self.mark.load(Ordering::Acquire) & FORWARDED != 0

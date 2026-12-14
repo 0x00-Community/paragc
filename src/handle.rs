@@ -464,6 +464,10 @@ pub struct RootTable {
     ready: UnsafeCell<Vec<usize>>,
     /// Next index of ready not yet taken
     cursor: AtomicUsize,
+    /// Weak tables: (slot, incarnation) of notifying slots cleared by a collection, for [`Scope::take_cleared`]
+    cleared: PushList<(usize, usize)>,
+    /// Weak tables: the last incarnation handed to a notifying slot (kept in its holder word; 0 = not notifying)
+    incarnations: AtomicUsize,
 }
 
 // SAFETY: ready changes only during collection (heap held exclusively, no mutators) and is read only during a scope; the rest are atomics / lock-free structures
@@ -497,10 +501,10 @@ impl RootTable {
     /// After a cross-heap collection: clear the slots pointing at cross-heap objects that `alive` says are dead (for weak tables). SAFETY (caller): no mutators.
     #[cfg(crossheap)]
     pub unsafe fn clear_crossed(&self, alive: impl Fn(*mut u8) -> bool) {
-        for slot in self.slots.iter() {
+        for (i, slot) in self.slots.iter().enumerate() {
             let p = slot.load();
-            if !p.is_null() && Self::crossed(p) && !alive(Header::data(p)) {
-                let _ = slot.ptr.compare_exchange(p, null_mut(), Ordering::AcqRel, Ordering::Relaxed);
+            if !p.is_null() && Self::crossed(p) && !alive(Header::data(p)) && slot.ptr.compare_exchange(p, null_mut(), Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                self.cleared(i, slot);
             }
         }
     }
@@ -539,8 +543,29 @@ impl RootTable {
 
     /// A handle is dropped: clear the slot and return its index (at any time, on any thread).
     pub fn release(&self, i: usize) {
-        self.slot(i).store(null_mut());
+        let slot = self.slot(i);
+        slot.store(null_mut());
+        // Weak tables: a dropped slot no longer notifies (its clears logged earlier are skipped by take_cleared)
+        slot.holder.store(NO_HOLDER, Ordering::Relaxed);
         self.returned.push(i);
+    }
+
+    /// A weak table: a fresh incarnation for a notifying slot (never [`NO_HOLDER`]).
+    fn incarnation(&self) -> usize {
+        loop {
+            let n = self.incarnations.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if n != NO_HOLDER {
+                return n;
+            }
+        }
+    }
+
+    /// A weak table: the slot `i` was cleared by a collection (no mutators); notifying slots are logged.
+    fn cleared(&self, i: usize, slot: &Entry) {
+        let incarnation = slot.holder.load(Ordering::Relaxed);
+        if incarnation != NO_HOLDER {
+            self.cleared.push((i, incarnation));
+        }
     }
 
     /// Evacuating collections: hand each root to `f` (mark, moving if needed) and change it to the new address returned.
@@ -632,7 +657,7 @@ impl RootTable {
     pub unsafe fn clear_unreached(&self, epoch: u32, parity: bool) {
         // SAFETY: see above
         unsafe { self.recycle() };
-        for slot in self.slots.iter() {
+        for (i, slot) in self.slots.iter().enumerate() {
             let old = slot.load();
             if old.is_null() || Self::crossed(old) {
                 continue;
@@ -644,8 +669,8 @@ impl RootTable {
                 unsafe { &*new }.rc_stick(parity);
             }
             let new = new.map_or(null_mut(), <*const Header>::cast_mut);
-            if !core::ptr::eq(old, new) {
-                let _ = slot.ptr.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire);
+            if !core::ptr::eq(old, new) && slot.ptr.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok() && new.is_null() {
+                self.cleared(i, slot);
             }
         }
     }
@@ -890,6 +915,18 @@ impl<B: Brand> Weak<'_, B> {
     pub fn is_cleared(&self) -> bool {
         self.table.slot(self.slot).load().is_null()
     }
+
+    /// Its identity among the heap's live weak references, as reported by [`Scope::take_cleared`] (for one made with [`Scope::weak_notify`]).
+    pub fn id(&self) -> WeakId {
+        WeakId { slot: self.slot, incarnation: self.table.slot(self.slot).holder.load(Ordering::Relaxed) }
+    }
+}
+
+/// Identifies a [`Weak`] while it exists ([`Weak::id`], [`Scope::take_cleared`]); ids of dropped weak references may be reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WeakId {
+    slot: usize,
+    incarnation: usize,
 }
 
 impl<B: Brand> Drop for Weak<'_, B> {
@@ -913,6 +950,25 @@ impl<'heap> Scope<'heap, '_> {
         let table = self.heap().weaks().clone();
         let slot = table.claim(gc.header(), NO_HOLDER);
         Weak { table, slot, _brand: PhantomData }
+    }
+
+    /// As [`Scope::weak`], and the collection that clears it reports it to [`Scope::take_cleared`] (dropping it reports nothing).
+    pub fn weak_notify<'s, B: Brand>(&'s self, gc: ScopeLocal<'heap, 's, B::Of<'heap, 's>>) -> Weak<'heap, B> {
+        let table = self.heap().weaks().clone();
+        let incarnation = table.incarnation();
+        let slot = table.claim(gc.header(), incarnation);
+        Weak { table, slot, _brand: PhantomData }
+    }
+
+    /// Hand `f` the id of each [`Scope::weak_notify`] reference cleared by collections since the last call, once each; ones already dropped are skipped.
+    pub fn take_cleared(&self, mut f: impl FnMut(WeakId)) {
+        let table = self.heap().weaks();
+        for (slot, incarnation) in table.cleared.take() {
+            let entry = table.slot(slot);
+            if entry.load().is_null() && entry.holder.load(Ordering::Relaxed) == incarnation {
+                f(WeakId { slot, incarnation });
+            }
+        }
     }
 
     /// The object a weak reference points at; None once collected. An object obtained during concurrent marking counts as referenced (it gets marked) and does not die this round.
