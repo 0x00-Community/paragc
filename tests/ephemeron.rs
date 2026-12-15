@@ -679,3 +679,92 @@ fn young_collections_rely_on_insert_sticks() {
     assert_eq!(ids(&heap, &table), [None]);
     assert_eq!(world.dead_count(), 2);
 }
+
+/// A container whose entries move into a new holder object after every collection (as an embedder's copy-on-write cell does) and that, in young collections,
+/// traces only the entries added since the previous collection
+struct Bag<'heap, 'scope> {
+    items: Box<Shared<Vec<Gc<'heap, 'scope, Node<'heap, 'scope>>>>>,
+    /// Entries before this index existed at the previous collection
+    old: usize,
+}
+
+brand!(BagB = for<'heap, 'scope> Bag<'heap, 'scope>);
+
+// SAFETY: every entry is traced except, in young collections, the old ones (which young collections need no edge to, and whose counts stay with them)
+unsafe impl Trace for Bag<'_, '_> {
+    fn trace(&self, t: &mut Tracer<'_>) {
+        // SAFETY: changed only by the mutator in a scope, read here in a pause
+        let items = unsafe { &*self.items.0.get() };
+        let from = if t.young() { self.old.min(items.len()) } else { 0 };
+        for x in &items[from..] {
+            x.trace(t);
+        }
+    }
+
+    fn relocate(&mut self, t: &mut Tracer<'_>) {
+        let from = if t.young() { self.old } else { 0 };
+        let items = self.items.0.get_mut();
+        let from = from.min(items.len());
+        for x in &mut items[from..] {
+            x.relocate(t);
+        }
+    }
+}
+
+#[derive(Trace)]
+struct BagHolder<'heap, 'scope> {
+    bag: Slot<'heap, 'scope, Bag<'heap, 'scope>>,
+}
+
+brand!(BagHolderB = for<'heap, 'scope> BagHolder<'heap, 'scope>);
+
+/// Old objects skipped by several young collections in a row (never traced again after the first) stay alive and in place: they are only held by the container,
+/// so a wrong count or a missed mark would free them. A full collection in between traces everything; all die with the container.
+#[test]
+fn old_objects_skipped_by_young_collections_stay() {
+    const ROUNDS: usize = 12;
+    const PER_ROUND: usize = if cfg!(miri) { 20 } else { 2_000 };
+    for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
+        let mut world = World::new(ROUNDS * PER_ROUND);
+        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        heap.set_young_evacuation(mode);
+        heap.collect();
+        let holder = heap.scope_shared(|m| m.global::<BagHolderB>(m.alloc(BagHolder { bag: Slot::default() })));
+        let mut addrs: Vec<usize> = Vec::new();
+        for round in 0..ROUNDS {
+            heap.scope_shared(|m| {
+                let h = m.scope_in(&holder);
+                // Move the entries into a new bag; the old one keeps nothing (and so uncounts nothing when released)
+                let items = h.bag.get().map_or_default(|b| core::mem::take(unsafe { &mut *b.items.0.get() }));
+                let old = items.len();
+                let bag = m.alloc(Bag { items: Box::new(Shared(UnsafeCell::new(items))), old });
+                for _ in 0..PER_ROUND {
+                    let x = world.node(m, 0);
+                    // SAFETY: the only mutator, in a scope
+                    unsafe { &mut *bag.items.0.get() }.push(x);
+                }
+                h.bag.set(m, Some(bag));
+            });
+            if round == ROUNDS / 2 {
+                heap.collect();
+            } else {
+                heap.collect_young();
+            }
+            assert_eq!(world.dead_count(), 0, "{mode:?} round {round}: an old entry was freed");
+            assert_eq!(heap.last_collection(), Some(if round == ROUNDS / 2 { CollectionKind::Full } else { CollectionKind::Young }));
+            // Every entry is the node it was, at the address it had (old ones do not move again)
+            let now: Vec<(usize, usize)> = heap.scope_shared(|m| {
+                let bag = m.scope_in(&holder).bag.get().expect("set");
+                // SAFETY: read in a scope
+                unsafe { &*bag.items.0.get() }.iter().map(|x| (x.id, x.as_ptr().addr())).collect()
+            });
+            assert!(now.iter().enumerate().all(|(i, &(id, _))| id == i), "{mode:?} round {round}: entries out of order");
+            let stable = round.saturating_sub(1) * PER_ROUND;
+            assert!(addrs.iter().zip(&now).take(stable).all(|(a, &(_, b))| *a == b) || round == ROUNDS / 2, "{mode:?} round {round}: an old object moved in a young collection");
+            addrs = now.into_iter().map(|(_, a)| a).collect();
+        }
+        drop(holder);
+        heap.collect();
+        assert_eq!(world.dead_count(), ROUNDS * PER_ROUND, "{mode:?}");
+    }
+}

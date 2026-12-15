@@ -300,9 +300,14 @@ impl Tracer<'_> {
         self.answer = self.promoter.map(Promoter::type_of::<T>);
     }
 
-    /// This trace belongs to a young collection. Then every object that existed at the previous collection and was traced by it (or allocated during its concurrent marking)
-    /// is old: this collection neither moves nor frees it and needs no edge to it, so a container may skip the parts it has not changed since the previous collection
-    /// (its new or rewritten edges must still be traced). False in full, group and concurrent collections, which trace everything, and when releasing by count.
+    /// This trace belongs to a young collection. In a young collection every old object (one that survived any earlier collection, however many young collections ago)
+    /// is neither moved nor freed by this collection, and nothing needs to trace an edge to it: a container may skip the edges it has not added or rewritten since the
+    /// previous collection, even if several young collections skipped them before (its new and rewritten edges must still be traced).
+    ///
+    /// Old objects are still released by reference count, in the background between collections. A skipped edge stays counted from the trace that first counted it
+    /// (it is uncounted only when its holder is released by count, which traces everything); a container whose skipped edges move to a new holder object must not let the
+    /// old holder uncount them (for example: its trace no longer reports them). Full, group and concurrent collections trace everything and recount: false there,
+    /// and when releasing by count.
     pub fn young(&self) -> bool {
         self.reach == Reach::Young
     }
