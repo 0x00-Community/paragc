@@ -947,7 +947,7 @@ impl<'heap> Heap<'heap> {
         let pool = self.pool.get_or_init(|| Pool::new(self.threads));
         let workers = pool.sized(self.blocks.len() + self.large.len());
         // While a promoted object is scanned, each of its edges is incremented (young objects' edges are counted from promotion on)
-        let mark = Marking::new(workers, epoch, &self.grey).counting(counting.then_some(parity)).ephemerons(self.young_ephemerons());
+        let mark = Marking::new(workers, epoch, &self.grey).counting(counting.then_some(parity)).ephemerons(self.young_ephemerons()).young();
         let moved = AtomicUsize::new(0);
         if mode == YoungEvacuation::Off {
             // SAFETY: &mut self ⇒ no mutators

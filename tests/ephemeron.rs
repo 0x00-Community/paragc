@@ -3,7 +3,7 @@ use std::cell::UnsafeCell;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use paragc::{CollectionKind, Ephemerons, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, YoungEvacuation, brand};
 
@@ -604,4 +604,78 @@ fn random_graphs_match_a_naive_fixpoint() {
         heap.collect();
         assert_eq!(world.dead_count(), NODES, "seed {seed}");
     }
+}
+
+/// What `Tracer::young` said each time a probe was traced: [young, not young]
+static PROBED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+struct Probe;
+
+// SAFETY: no ScopeLocal
+unsafe impl Trace for Probe {
+    fn trace(&self, t: &mut Tracer<'_>) {
+        PROBED[usize::from(!t.young())].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn relocate(&mut self, t: &mut Tracer<'_>) {
+        self.trace(t);
+    }
+}
+
+#[derive(Trace)]
+struct Probed<'heap, 'scope> {
+    probe: Slot<'heap, 'scope, Probe>,
+}
+
+brand!(ProbedB = for<'heap, 'scope> Probed<'heap, 'scope>);
+
+/// Tracer::young: true when a young collection traces a young object, false in full collections and when releasing by count
+#[test]
+fn tracer_reports_young() {
+    let probed = || PROBED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    heap.collect();
+    let holder = heap.scope_shared(|m| {
+        let h = m.alloc(Probed { probe: Slot::default() });
+        h.probe.set(m, Some(m.alloc(Probe)));
+        m.global::<ProbedB>(h)
+    });
+    heap.collect_young();
+    assert_eq!(probed(), [1, 0], "a young collection traced the young probe");
+    heap.collect_young();
+    assert_eq!(probed(), [1, 0], "old objects are not traced again by young collections");
+    heap.collect();
+    assert_eq!(probed(), [1, 1], "a full collection traces everything");
+    heap.scope_shared(|m| m.scope_in(&holder).probe.set(m, None));
+    heap.collect_young();
+    heap.collect_young();
+    assert_eq!(probed(), [1, 2], "release by count is not a young trace");
+}
+
+/// Young collections do not stick: a young table's keys rely on the sticks made at insert (the count parity flips only in full collections), so dropping the last counted
+/// reference to a key does not release it by count while its entry exists
+#[test]
+fn young_collections_rely_on_insert_sticks() {
+    let mut world = World::new(3);
+    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    heap.collect();
+    let (table, holder) = heap.scope_shared(|m| {
+        let t = map(m);
+        let holder = world.node(m, 1);
+        let k = world.node(m, 0);
+        let v = world.node(m, 0);
+        insert(m, t, k, v);
+        holder.out[0].set(m, Some(k));
+        (m.global::<MapB>(t), m.global::<NodeB>(holder))
+    });
+    heap.collect_young();
+    heap.collect_young();
+    heap.scope_shared(|m| m.scope_in(&holder).out[0].set(m, None));
+    heap.collect_young();
+    heap.collect_young();
+    assert_eq!(world.dead_count(), 0, "the key and value are stuck since insert");
+    assert_eq!(ids(&heap, &table), [Some((1, 2))]);
+    heap.collect();
+    assert_eq!(ids(&heap, &table), [None]);
+    assert_eq!(world.dead_count(), 2);
 }

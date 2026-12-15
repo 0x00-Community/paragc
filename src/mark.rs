@@ -140,6 +140,15 @@ enum Key {
     Alive(Option<NonNull<u8>>),
 }
 
+/// What a trace covers
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Young objects only (a young collection: old objects are neither moved nor freed)
+    Young,
+    /// Everything (full, group and concurrent collections; release by count)
+    All,
+}
+
 /// The per-type functions of an [`Ephemerons`] table, kept with each pending entry
 struct EphemeronFns {
     live: unsafe fn(NonNull<()>, u32, &mut Tracer<'_>),
@@ -218,6 +227,8 @@ pub struct Tracer<'t> {
     ephemeral: Ephemeral,
     /// Ephemeron entries whose key was not reached yet (exact mode)
     pending: Vec<Pending>,
+    /// What this trace covers (see [`Tracer::young`])
+    reach: Reach,
 }
 
 /// See [`Tracer::edge`]
@@ -289,6 +300,13 @@ impl Tracer<'_> {
         self.answer = self.promoter.map(Promoter::type_of::<T>);
     }
 
+    /// This trace belongs to a young collection. Then every object that existed at the previous collection and was traced by it (or allocated during its concurrent marking)
+    /// is old: this collection neither moves nor frees it and needs no edge to it, so a container may skip the parts it has not changed since the previous collection
+    /// (its new or rewritten edges must still be traced). False in full, group and concurrent collections, which trace everything, and when releasing by count.
+    pub fn young(&self) -> bool {
+        self.reach == Reach::Young
+    }
+
     /// An ephemeron key, from `E::trace` (see [`Ephemerons`]). True: the key is alive this collection (reached already, old in a young collection, not in this heap,
     /// or kept strongly by a concurrent marking or group collection), and its count is stuck: trace the value now with [`Tracer::weak_value`].
     /// False: the entry is pending, resolved later in this pause through `E::live` / `E::dead` (or, when releasing by count, nothing to do).
@@ -327,7 +345,11 @@ impl Tracer<'_> {
     }
 
     /// Stick the count of the object at `data` (when counting: weakly held objects are left to tracing, as release by count could not clear the weak references first).
+    /// Young collections do not flip the count parity, so the sticks made at insert ([`crate::Scope::stick`]) and by the last full trace still hold: nothing to do.
     fn stick_data(&self, data: Option<NonNull<u8>>) {
+        if self.reach == Reach::Young {
+            return;
+        }
         if let (Some(parity), Some(data)) = (self.count, data) {
             let header = Header::of(data.as_ptr());
             #[cfg(crossheap)]
@@ -516,6 +538,7 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             edge: EdgeKind::Pointer,
             ephemeral: Ephemeral::Strong,
             pending: Vec::new(),
+            reach: Reach::All,
         }
     }
 
@@ -1027,6 +1050,8 @@ pub struct Marking<'g> {
     handle_roots: &'g [*const Header],
     /// How ephemeron keys are treated
     ephemeral: Ephemeral,
+    /// What this marking covers (see [`Tracer::young`])
+    reach: Reach,
     /// Pending ephemeron entries handed back by each worker id at the end of a round
     pending: Vec<CachePadded<UnsafeCell<Vec<Pending>>>>,
 }
@@ -1055,6 +1080,7 @@ impl<'g> Marking<'g> {
             #[cfg(crossheap)]
             handle_roots: &[],
             ephemeral: Ephemeral::Strong,
+            reach: Reach::All,
             pending: (0..workers).map(|_| CachePadded::new(UnsafeCell::new(Vec::new()))).collect(),
         }
     }
@@ -1063,6 +1089,12 @@ impl<'g> Marking<'g> {
     /// Otherwise they are ordinary edges.
     pub fn ephemerons(mut self, exact: bool) -> Self {
         self.ephemeral = if exact { Ephemeral::Exact } else { Ephemeral::Strong };
+        self
+    }
+
+    /// A young collection: reported to traced objects by [`Tracer::young`].
+    pub fn young(mut self) -> Self {
+        self.reach = Reach::Young;
         self
     }
 
@@ -1205,6 +1237,7 @@ impl<'g> Marking<'g> {
             let found = {
                 let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
                 t.ephemeral = self.ephemeral;
+                t.reach = self.reach;
                 for p in live {
                     // SAFETY: as above
                     unsafe { (p.fns.live)(p.table, p.entry, &mut t) };
@@ -1248,6 +1281,7 @@ impl<'g> Marking<'g> {
             // Counting as in the parallel round (atomic increments): the info word is shared with other bits
             let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
             t.ephemeral = self.ephemeral;
+            t.reach = self.reach;
             if !again {
                 self.relocate_roots(&mut t);
             }
@@ -1270,6 +1304,7 @@ impl<'g> Marking<'g> {
             // With a single worker nobody else changes counts (mutators do not touch counts, and the decrement queue is empty now)
             let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log).grouping(self.group);
             t.ephemeral = self.ephemeral;
+            t.reach = self.reach;
             #[cfg(crossheap)]
             {
                 t.promoter = promoter.as_ref();
