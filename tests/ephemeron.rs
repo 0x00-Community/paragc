@@ -3,7 +3,7 @@ use std::cell::UnsafeCell;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use paragc::{CollectionKind, Ephemerons, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, YoungEvacuation, brand};
 
@@ -603,5 +603,168 @@ fn random_graphs_match_a_naive_fixpoint() {
         drop((rooted, tables));
         heap.collect();
         assert_eq!(world.dead_count(), NODES, "seed {seed}");
+    }
+}
+
+/// What `Tracer::young` said each time a probe was traced: [young, not young]
+static PROBED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+struct Probe;
+
+// SAFETY: no ScopeLocal
+unsafe impl Trace for Probe {
+    fn trace(&self, t: &mut Tracer<'_>) {
+        PROBED[usize::from(!t.young())].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn relocate(&mut self, t: &mut Tracer<'_>) {
+        self.trace(t);
+    }
+}
+
+#[derive(Trace)]
+struct Probed<'heap, 'scope> {
+    probe: Slot<'heap, 'scope, Probe>,
+}
+
+brand!(ProbedB = for<'heap, 'scope> Probed<'heap, 'scope>);
+
+/// Tracer::young: true when a young collection traces a young object, false in full collections and when releasing by count
+#[test]
+fn tracer_reports_young() {
+    let probed = || PROBED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    heap.collect();
+    let holder = heap.scope_shared(|m| {
+        let h = m.alloc(Probed { probe: Slot::default() });
+        h.probe.set(m, Some(m.alloc(Probe)));
+        m.global::<ProbedB>(h)
+    });
+    heap.collect_young();
+    assert_eq!(probed(), [1, 0], "a young collection traced the young probe");
+    heap.collect_young();
+    assert_eq!(probed(), [1, 0], "old objects are not traced again by young collections");
+    heap.collect();
+    assert_eq!(probed(), [1, 1], "a full collection traces everything");
+    heap.scope_shared(|m| m.scope_in(&holder).probe.set(m, None));
+    heap.collect_young();
+    heap.collect_young();
+    assert_eq!(probed(), [1, 2], "release by count is not a young trace");
+}
+
+/// Young collections do not stick: a young table's keys rely on the sticks made at insert (the count parity flips only in full collections), so dropping the last counted
+/// reference to a key does not release it by count while its entry exists
+#[test]
+fn young_collections_rely_on_insert_sticks() {
+    let mut world = World::new(3);
+    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    heap.collect();
+    let (table, holder) = heap.scope_shared(|m| {
+        let t = map(m);
+        let holder = world.node(m, 1);
+        let k = world.node(m, 0);
+        let v = world.node(m, 0);
+        insert(m, t, k, v);
+        holder.out[0].set(m, Some(k));
+        (m.global::<MapB>(t), m.global::<NodeB>(holder))
+    });
+    heap.collect_young();
+    heap.collect_young();
+    heap.scope_shared(|m| m.scope_in(&holder).out[0].set(m, None));
+    heap.collect_young();
+    heap.collect_young();
+    assert_eq!(world.dead_count(), 0, "the key and value are stuck since insert");
+    assert_eq!(ids(&heap, &table), [Some((1, 2))]);
+    heap.collect();
+    assert_eq!(ids(&heap, &table), [None]);
+    assert_eq!(world.dead_count(), 2);
+}
+
+/// A container whose entries move into a new holder object after every collection (as an embedder's copy-on-write cell does) and that, in young collections,
+/// traces only the entries added since the previous collection
+struct Bag<'heap, 'scope> {
+    items: Box<Shared<Vec<Gc<'heap, 'scope, Node<'heap, 'scope>>>>>,
+    /// Entries before this index existed at the previous collection
+    old: usize,
+}
+
+brand!(BagB = for<'heap, 'scope> Bag<'heap, 'scope>);
+
+// SAFETY: every entry is traced except, in young collections, the old ones (which young collections need no edge to, and whose counts stay with them)
+unsafe impl Trace for Bag<'_, '_> {
+    fn trace(&self, t: &mut Tracer<'_>) {
+        // SAFETY: changed only by the mutator in a scope, read here in a pause
+        let items = unsafe { &*self.items.0.get() };
+        let from = if t.young() { self.old.min(items.len()) } else { 0 };
+        for x in &items[from..] {
+            x.trace(t);
+        }
+    }
+
+    fn relocate(&mut self, t: &mut Tracer<'_>) {
+        let from = if t.young() { self.old } else { 0 };
+        let items = self.items.0.get_mut();
+        let from = from.min(items.len());
+        for x in &mut items[from..] {
+            x.relocate(t);
+        }
+    }
+}
+
+#[derive(Trace)]
+struct BagHolder<'heap, 'scope> {
+    bag: Slot<'heap, 'scope, Bag<'heap, 'scope>>,
+}
+
+brand!(BagHolderB = for<'heap, 'scope> BagHolder<'heap, 'scope>);
+
+/// Old objects skipped by several young collections in a row (never traced again after the first) stay alive and in place: they are only held by the container,
+/// so a wrong count or a missed mark would free them. A full collection in between traces everything; all die with the container.
+#[test]
+fn old_objects_skipped_by_young_collections_stay() {
+    const ROUNDS: usize = 12;
+    const PER_ROUND: usize = if cfg!(miri) { 20 } else { 2_000 };
+    for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
+        let mut world = World::new(ROUNDS * PER_ROUND);
+        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        heap.set_young_evacuation(mode);
+        heap.collect();
+        let holder = heap.scope_shared(|m| m.global::<BagHolderB>(m.alloc(BagHolder { bag: Slot::default() })));
+        let mut addrs: Vec<usize> = Vec::new();
+        for round in 0..ROUNDS {
+            heap.scope_shared(|m| {
+                let h = m.scope_in(&holder);
+                // Move the entries into a new bag; the old one keeps nothing (and so uncounts nothing when released)
+                let items = h.bag.get().map_or_default(|b| core::mem::take(unsafe { &mut *b.items.0.get() }));
+                let old = items.len();
+                let bag = m.alloc(Bag { items: Box::new(Shared(UnsafeCell::new(items))), old });
+                for _ in 0..PER_ROUND {
+                    let x = world.node(m, 0);
+                    // SAFETY: the only mutator, in a scope
+                    unsafe { &mut *bag.items.0.get() }.push(x);
+                }
+                h.bag.set(m, Some(bag));
+            });
+            if round == ROUNDS / 2 {
+                heap.collect();
+            } else {
+                heap.collect_young();
+            }
+            assert_eq!(world.dead_count(), 0, "{mode:?} round {round}: an old entry was freed");
+            assert_eq!(heap.last_collection(), Some(if round == ROUNDS / 2 { CollectionKind::Full } else { CollectionKind::Young }));
+            // Every entry is the node it was, at the address it had (old ones do not move again)
+            let now: Vec<(usize, usize)> = heap.scope_shared(|m| {
+                let bag = m.scope_in(&holder).bag.get().expect("set");
+                // SAFETY: read in a scope
+                unsafe { &*bag.items.0.get() }.iter().map(|x| (x.id, x.as_ptr().addr())).collect()
+            });
+            assert!(now.iter().enumerate().all(|(i, &(id, _))| id == i), "{mode:?} round {round}: entries out of order");
+            let stable = round.saturating_sub(1) * PER_ROUND;
+            assert!(addrs.iter().zip(&now).take(stable).all(|(a, &(_, b))| *a == b) || round == ROUNDS / 2, "{mode:?} round {round}: an old object moved in a young collection");
+            addrs = now.into_iter().map(|(_, a)| a).collect();
+        }
+        drop(holder);
+        heap.collect();
+        assert_eq!(world.dead_count(), ROUNDS * PER_ROUND, "{mode:?}");
     }
 }
