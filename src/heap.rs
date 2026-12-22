@@ -128,7 +128,7 @@ pub struct Heap<'heap> {
     external_allocated: AtomicUsize,
     /// What the heap takes ([`Heap::su_current`], [`Heap::used`]) and the hooks watching it ([`Heap::watch_su`]); its blocks are counted by [`Pages`]
     units: StorageUnits<'heap>,
-    /// [`Heap::external`] when the last collection's sweep was done: the external bytes that survived it, for the growth policy
+    /// Bytes charged outside the heap when the last collection's sweep was done: the external bytes that survived it, for the growth policy
     external_live: AtomicUsize,
     /// Bytes newly taken since the last collection past which a collection is due ([`Heap::set_collect_threshold`]); [`AUTO_THRESHOLD`] for the growth policy of [`Heap::collect_if_needed`]
     threshold: AtomicUsize,
@@ -695,8 +695,8 @@ impl<'heap> Heap<'heap> {
         self.parallel_drop.store(on, Ordering::Relaxed);
     }
 
-    /// Bytes the heap holds now: its blocks (32 KiB each), its large objects and the bytes its objects own outside
-    /// it ([`Heap::external`]). It goes down only when sweeping gives blocks back or frees large objects, or a charge is dropped, so it does not depend on which collection ran last.
+    /// Bytes the heap holds now: its blocks (32 KiB each), its large objects and the bytes charged
+    /// outside it ([`Heap::charge_external`], [`Heap::charge_held`]). It goes down only when sweeping gives blocks back or frees large objects, or a charge is dropped, so it does not depend on which collection ran last.
     pub fn used(&self) -> usize {
         self.units.footprint().total(self.pages.held())
     }
@@ -707,7 +707,7 @@ impl<'heap> Heap<'heap> {
         self.units.footprint().usage(self.pages.held())
     }
 
-    /// Bytes the heap's objects take now, headers and [`Heap::external`] included, without the free space in blocks that [`Heap::used`] counts. An object counts until
+    /// Bytes the heap's objects take now, headers and the bytes charged outside it included, without the free space in blocks that [`Heap::used`] counts. An object counts until
     /// it is swept or released.
     pub fn effective(&self) -> usize {
         self.units.footprint().effective()
@@ -751,8 +751,18 @@ impl<'heap> Heap<'heap> {
     /// limit and towards the next collection — until the returned charge is dropped. Dropping it (on any thread, also after the heap is gone) gives them back;
     /// keep it with the memory, so that finalizing the object gives the bytes back with it.
     pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
-        let charge = self.units.footprint().charge(bytes);
-        self.external_allocated.fetch_add(bytes, Ordering::Relaxed);
+        self.charged(self.units.footprint().charge_external(bytes))
+    }
+
+    /// As [`Heap::charge_external`], for bytes that are not the program's own buffers (code, source text, tables): all the same but that [`Heap::external`] leaves them out,
+    /// so a host that gives buffers a budget of their own does not find these in it.
+    pub fn charge_held(&self, bytes: usize) -> ExternalCharge {
+        self.charged(self.units.footprint().charge_held(bytes))
+    }
+
+    /// `charge` was made: it brings the next collection closer, and the hooks look.
+    fn charged(&self, charge: ExternalCharge) -> ExternalCharge {
+        self.external_allocated.fetch_add(charge.bytes(), Ordering::Relaxed);
         self.check_collect();
         self.observe_su();
         charge
@@ -763,8 +773,8 @@ impl<'heap> Heap<'heap> {
         self.units.footprint().is_charged(charge)
     }
 
-    /// Set the collection threshold: once `bytes` were newly taken since the last collection (blocks taken for allocation, large objects made and bytes charged with
-    /// [`Heap::charge_external`]), a collection is due — [`Heap::collect_if_needed`] collects, and the hook set with [`Heap::on_collect_needed`] is called. `None` returns
+    /// Set the collection threshold: once `bytes` were newly taken since the last collection (blocks taken for allocation, large objects made and bytes charged outside
+    /// the heap), a collection is due — [`Heap::collect_if_needed`] collects, and the hook set with [`Heap::on_collect_needed`] is called. `None` returns
     /// to the growth policy (live bytes after the last collection plus the external bytes that survived it, times [`GROWTH`], at least [`MIN_TRIGGER`]).
     pub fn set_collect_threshold(&self, bytes: Option<NonZeroUsize>) {
         self.threshold.store(bytes.map_or(AUTO_THRESHOLD, NonZeroUsize::get), Ordering::Relaxed);
@@ -830,7 +840,7 @@ impl<'heap> Heap<'heap> {
         self.sweeper.finish(pool, self, self.parallel_drop.load(Ordering::Relaxed));
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
         if swept {
-            self.external_live.store(self.external(), Ordering::Relaxed);
+            self.external_live.store(self.units.footprint().outside(), Ordering::Relaxed);
         }
         self.observe_su();
     }
@@ -1724,6 +1734,11 @@ impl<'heap> Scope<'heap, '_> {
     /// [`Heap::charge_external`] from inside a scope.
     pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
         self.heap().charge_external(bytes)
+    }
+
+    /// [`Heap::charge_held`] from inside a scope.
+    pub fn charge_held(&self, bytes: usize) -> ExternalCharge {
+        self.heap().charge_held(bytes)
     }
 
     /// [`Heap::is_charged`] from inside a scope.

@@ -19,7 +19,7 @@
 | 活对象，含对象头 | 算 | 算 |
 | 还没回收的垃圾 | 算 | 算 |
 | 大对象 | 算 | 算 |
-| 用 `charge_external` 记账的字节 | 算 | 算 |
+| 用 `charge_external` 或 `charge_held` 记账的字节 | 算 | 算 |
 | 对象之间的空洞、正在填的块剩下的部分 | 算 | 不算 |
 | 留给下一轮备用的空块 | 算 | 不算 |
 | cross-heap 里的对象 | 不算 | 不算 |
@@ -81,7 +81,7 @@ heap.watch_su(1, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, 
 | --- | --- |
 | `Tlab` 取了一个块 | 分配线程 |
 | 造了一个大对象 | 分配线程 |
-| 用 `charge_external` 记了账 | 记账线程 |
+| 用 `charge_external` 或 `charge_held` 记了账 | 记账线程 |
 | 清扫结束：`collect`、`collect_young`、`collect_group`、`shrink`、`sweep_concurrently` 的末尾 | 调用它们的线程 |
 
 由此有三点要注意：
