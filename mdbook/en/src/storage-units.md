@@ -34,8 +34,10 @@ own buffer first; what scopes open on *other* threads cut from their current blo
 
 Which one to use:
 
-- **Bill and limit by `total`.** It is the memory the machine is without.
-- **Judge a program by `effective`.** It does not depend on how blocks happen to be filled.
+- **Bill by `total`.** It is the memory the machine is without.
+- **Limit by `effective`, after a collection.** A hook on it tells that usage passed the limit, garbage included; collect at the next safe point, and stop
+  the program only if `effective` is still over. `total` would stop programs whose data fits: right after a long stretch without a collection it still
+  holds blocks that a few live objects are strewn over, and only blocks an earlier collection swept are compacted, so it follows after the next one.
 - **Compare them** to see fragmentation. After `collect` a wide gap may also be spare blocks: `shrink` gives those back.
 
 ## Hooks

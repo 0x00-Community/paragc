@@ -191,6 +191,7 @@ impl Header {
         if t.asking() {
             return;
         }
+        t.is_a::<T>();
         if t.relocating() {
             // SAFETY: see above
             unsafe { &mut *data.cast::<T>() }.relocate(t);
