@@ -321,3 +321,179 @@ fn a_hook_that_uses_its_heap_all_the_same() {
         assert!(told.load(Ordering::Relaxed) >= if cfg!(miri) { 1 } else { 3 });
     });
 }
+
+/// Panics when it dies, if armed.
+struct Fuse(Arc<AtomicBool>);
+
+impl Drop for Fuse {
+    fn drop(&mut self) {
+        assert!(!self.0.swap(false, Ordering::AcqRel), "the fuse blew");
+    }
+}
+
+// SAFETY: no pointers into the heap
+unsafe impl Trace for Fuse {
+    const NO_EDGES: bool = true;
+    fn trace(&self, _: &mut Tracer<'_>) {}
+}
+
+#[derive(Trace)]
+struct Charge<'heap, 'scope> {
+    next: Slot<'heap, 'scope, Charge<'heap, 'scope>>,
+    fuse: Fuse,
+}
+
+brand!(ChargeB = for<'heap, 'scope> Charge<'heap, 'scope>);
+
+/// One destructor among many panics, while the dead are swept or while objects are released by count: the collection reports it, and the heap goes on and ends.
+#[test]
+fn a_destructor_that_panics_ends_its_collection() {
+    const LISTS: usize = if cfg!(miri) { 40 } else { 2_000 };
+    const LINKS: usize = if cfg!(miri) { 5 } else { 100 };
+    for by_count in [false, true] {
+        for parallel in [true, false] {
+            ends(move |threads| {
+                let armed = Arc::new(AtomicBool::new(false));
+                Heap::new(threads, |mut heap| {
+                    heap.set_parallel_drop(parallel);
+                    let lists: Vec<_> = heap.scope_shared(|s| (0..LISTS).map(|_| s.global::<ChargeB>((1..LINKS).fold(s.alloc(Charge { next: None.into(), fuse: Fuse(Arc::clone(&armed)) }), |head, _| s.alloc(Charge { next: head.into(), fuse: Fuse(Arc::clone(&armed)) })))).collect());
+                    if by_count {
+                        // Old and counted, and the roots counted as well
+                        heap.collect();
+                        heap.collect_young();
+                    }
+                    drop(lists);
+                    armed.store(true, Ordering::Release);
+                    let blown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        heap.collect_young();
+                        heap.collect_young();
+                    }));
+                    assert!(blown.is_err(), "by count {by_count}, parallel {parallel}: the panic is reported");
+                    let kept = heap.scope_shared(|s| list(s, 1000, None));
+                    heap.collect();
+                    heap.collect_young();
+                    heap.scope(|s| assert_eq!(length(s, &kept), 1000));
+                });
+            });
+        }
+    }
+}
+
+/// Panics when it is traced by a collector thread (or by any, when there is just the caller), if armed. A `Trace` must not, but if it does the other threads that mark do
+/// not wait for the one that is gone.
+struct Trap {
+    armed: Arc<AtomicBool>,
+    alone: bool,
+}
+
+// SAFETY: no pointers into the heap
+unsafe impl Trace for Trap {
+    fn trace(&self, _: &mut Tracer<'_>) {
+        let here = self.alone || thread::current().name().is_some_and(|n| n.starts_with("paragc-"));
+        assert!(!(here && self.armed.swap(false, Ordering::AcqRel)), "the trap shut");
+    }
+}
+
+#[derive(Trace)]
+struct Trapped<'heap, 'scope> {
+    next: Slot<'heap, 'scope, Trapped<'heap, 'scope>>,
+    trap: Trap,
+}
+
+brand!(TrappedB = for<'heap, 'scope> Trapped<'heap, 'scope>);
+
+#[test]
+fn a_trace_that_panics_ends_its_collection() {
+    const LISTS: usize = if cfg!(miri) { 40 } else { 2_000 };
+    // Under Miri as well more than one block, or there is no work for a second thread
+    const LINKS: usize = if cfg!(miri) { 50 } else { 100 };
+    ends(|threads| {
+        let armed = Arc::new(AtomicBool::new(false));
+        let blown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Heap::new(threads, |mut heap| {
+                let trap = || Trap { armed: Arc::clone(&armed), alone: threads == NonZeroUsize::MIN };
+                let lists: Vec<_> = heap.scope_shared(|s| (0..LISTS).map(|_| s.global::<TrappedB>((1..LINKS).fold(s.alloc(Trapped { next: None.into(), trap: trap() }), |head, _| s.alloc(Trapped { next: head.into(), trap: trap() })))).collect());
+                heap.collect();
+                armed.store(true, Ordering::Release);
+                // The others may come too late for one of them
+                for _ in 0..100 {
+                    heap.collect();
+                }
+                drop(lists);
+            });
+        }));
+        assert!(blown.is_err(), "the panic is reported");
+        assert!(!armed.load(Ordering::Acquire));
+    });
+}
+
+/// Counts its death and panics in it, when it is one of those that do.
+struct Shell {
+    id: usize,
+    dead: Arc<AtomicUsize>,
+}
+
+const DUD: usize = 7;
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        self.dead.fetch_add(1, Ordering::Relaxed);
+        assert!(!self.id.is_multiple_of(DUD), "shell {}", self.id);
+    }
+}
+
+// SAFETY: no pointers into the heap
+unsafe impl Trace for Shell {
+    const NO_EDGES: bool = true;
+    fn trace(&self, _: &mut Tracer<'_>) {}
+}
+
+brand!(ShellB = for<'heap, 'scope> Shell);
+
+const SHELLS: usize = if cfg!(miri) { 200 } else { 100_000 };
+
+fn shells<'heap>(heap: &Heap<'heap>, dead: &Arc<AtomicUsize>) -> Vec<ScopeGlobal<'heap, 'heap, ShellB>> {
+    heap.scope_shared(|s| (0..SHELLS).map(|id| s.global(s.alloc(Shell { id, dead: Arc::clone(dead) }))).collect())
+}
+
+/// What a shell said, once: the panic the closure ends with.
+fn blown(f: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("a panic is reported");
+    *payload.downcast::<String>().expect("a message")
+}
+
+/// Many destructors panic in one sweep: one of the panics is reported, once, and everything dead is finalized.
+#[test]
+fn of_many_destructors_that_panic_one_is_reported_and_all_run() {
+    for parallel in [true, false] {
+        ends(move |threads| {
+            let dead = Arc::new(AtomicUsize::new(0));
+            Heap::new(threads, |mut heap| {
+                heap.set_parallel_drop(parallel);
+                drop(shells(&heap, &dead));
+                assert!(blown(|| heap.collect()).starts_with("shell "));
+                assert_eq!(dead.load(Ordering::Relaxed), SHELLS, "parallel {parallel}");
+                heap.collect();
+                assert_eq!(heap.effective(), 0);
+            });
+        });
+    }
+}
+
+/// A heap that goes with such objects in it: the panic is reported once they are all finalized. When it goes because of another panic, that one goes on and the process lives.
+#[test]
+fn a_heap_that_goes_with_panicking_destructors() {
+    ends(|threads| {
+        for unwinding in [false, true] {
+            let dead = Arc::new(AtomicUsize::new(0));
+            let said = blown(|| {
+                Heap::new(threads, |heap| {
+                    let _kept = shells(&heap, &dead);
+                    assert!(!unwinding, "{}", "the first");
+                });
+            });
+            assert!(if unwinding { said == "the first" } else { said.starts_with("shell ") }, "{said}");
+            assert_eq!(dead.load(Ordering::Relaxed), SHELLS);
+        }
+    });
+}

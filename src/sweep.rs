@@ -31,7 +31,7 @@ use crate::layout::LARGE_MMAP;
 use crate::layout::{Block, Core, Finalize, GRANULE, Header, SOLO_BUDGET, State};
 use crate::mark::{Tracer, TracerInternal};
 use crate::storageunit::Footprint;
-use crate::sync::Pool;
+use crate::sync::{Bell, Panics, Pool};
 
 /// A separately allocated large object (header pointer).
 #[derive(Clone, Copy)]
@@ -66,12 +66,13 @@ impl Large {
     }
 
     /// Finalize and free. SAFETY (caller): it is dead and nobody touches it again.
-    unsafe fn free(self) {
+    unsafe fn free(self, panics: &Panics) {
         let bytes = self.header().bytes();
         // Objects promoted into a cross-heap (moved away) have no destructor; the destructor word holds the new address
         if !self.header().is_forwarded() {
             // SAFETY: not marked ⇒ unreachable
-            unsafe { Header::finalize(self.0.as_ptr()) };
+            let mut left = Some(self.0.as_ptr());
+            panics.through(|| left.take().map(|h| unsafe { Header::finalize(h) }));
         }
         #[cfg(all(target_os = "linux", not(miri)))]
         if bytes >= LARGE_MMAP {
@@ -108,6 +109,8 @@ pub trait Sink {
     fn large(&self, survivor: Large);
     /// Where what dies is counted off
     fn footprint(&self) -> &Footprint;
+    /// Where the panics of destructors go
+    fn panics(&self) -> &Panics;
 }
 
 #[derive(Default)]
@@ -120,6 +123,8 @@ pub struct Sweeper {
     next_large: AtomicUsize,
     /// Items not yet swept (taken but unfinished ones included)
     unfinished: AtomicUsize,
+    /// Rung when the last of them is
+    swept: Bell,
     /// How many more empty blocks may be kept as spares
     spare: AtomicUsize,
     /// Live bytes this round (including headers)
@@ -161,17 +166,17 @@ impl Sweeper {
     }
 
     /// Take an unswept block and sweep it. Returns None when there is nothing left to take. Call [`Sweeper::finished`] after handing out the result.
-    pub fn sweep_next_block(&self, footprint: &Footprint) -> Option<Outcome> {
-        let (b, state) = self.sweep_claimed(footprint, None)?;
+    pub fn sweep_next_block(&self, footprint: &Footprint, panics: &Panics) -> Option<Outcome> {
+        let (b, state) = self.sweep_claimed(footprint, panics, None)?;
         Some(self.settle(b, state))
     }
 
     /// Take an unswept block and sweep it (`deferred`: see [`Block::sweep`]); returns the block and its state.
-    fn sweep_claimed(&self, footprint: &Footprint, deferred: Option<&mut Vec<usize>>) -> Option<(Block, State)> {
+    fn sweep_claimed(&self, footprint: &Footprint, panics: &Panics, deferred: Option<&mut Vec<usize>>) -> Option<(Block, State)> {
         let i = self.next_block.fetch_add(1, Ordering::AcqRel);
         let b = *self.blocks.get(i)?;
         // SAFETY: this round's marking is complete; the block was given to this taker only and nobody allocates into it before it is swept
-        let (state, live, dead) = unsafe { b.sweep::<Header>(self.epoch, deferred) };
+        let (state, live, dead) = unsafe { b.sweep::<Header>(self.epoch, panics, deferred) };
         self.live.fetch_add(live, Ordering::Relaxed);
         footprint.small_died(dead);
         Some((b, state))
@@ -207,7 +212,9 @@ impl Sweeper {
 
     /// An item is done (call after handing out the result).
     pub fn finished(&self) {
-        self.unfinished.fetch_sub(1, Ordering::AcqRel);
+        if self.unfinished.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.swept.ring();
+        }
     }
 
     /// Take an unswept large object and sweep it; a live one goes to `sink`. Returns false when there is nothing left. `defer`: a dead one is not finalized but put on the pending list.
@@ -223,7 +230,7 @@ impl Sweeper {
         } else {
             sink.footprint().large_died(l.header().bytes());
             // SAFETY: this round's marking is complete and it is not marked ⇒ unreachable; this large object was given to this taker only
-            unsafe { l.free() };
+            unsafe { l.free(sink.panics()) };
         }
         self.finished();
         true
@@ -233,7 +240,7 @@ impl Sweeper {
     /// the caller finalizes on the spot and handles a batch of pending items after each block.
     fn work(&self, sink: &impl Sink, defer: bool, caller: bool) {
         let mut dead = Vec::new();
-        while let Some((b, state)) = self.sweep_claimed(sink.footprint(), defer.then_some(&mut dead)) {
+        while let Some((b, state)) = self.sweep_claimed(sink.footprint(), sink.panics(), defer.then_some(&mut dead)) {
             if defer {
                 self.pending.push(Pending::Block(b, state, core::mem::take(&mut dead)));
                 continue;
@@ -252,16 +259,19 @@ impl Sweeper {
         loop {
             match self.pending.steal() {
                 Steal::Success(Pending::Block(b, state, dead)) => {
-                    for addr in dead {
-                        // SAFETY: objects judged dead while sweeping, not yet finalized; nobody touches the block before it is handed out
-                        unsafe { <Header as Finalize>::finalize(core::ptr::with_exposed_provenance::<Core>(addr)) };
-                    }
+                    let mut dead = dead.into_iter();
+                    sink.panics().through(|| {
+                        for addr in dead.by_ref() {
+                            // SAFETY: objects judged dead while sweeping, not yet finalized; nobody touches the block before it is handed out
+                            unsafe { <Header as Finalize>::finalize(core::ptr::with_exposed_provenance::<Core>(addr)) };
+                        }
+                    });
                     sink.block(self.settle(b, state));
                 }
                 Steal::Success(Pending::Large(l)) => {
                     sink.footprint().large_died(l.header().bytes());
                     // SAFETY: a large object judged dead, only on the pending list
-                    unsafe { l.free() }
+                    unsafe { l.free(sink.panics()) }
                 }
                 Steal::Retry => continue,
                 Steal::Empty => return,
@@ -277,14 +287,8 @@ impl Sweeper {
             return;
         }
         pool.team(self.unfinished()).run(|me| self.work(sink, !parallel_drop && me != 0, me == 0));
-        let backoff = Backoff::new();
-        loop {
-            self.drain(sink);
-            if self.is_done() {
-                return;
-            }
-            backoff.snooze();
-        }
+        self.drain(sink);
+        self.swept.wait(|| self.is_done());
     }
 }
 
@@ -294,6 +298,7 @@ pub struct Releaser<'h> {
     /// Blocks in which objects were released (lines recomputed at the next pause)
     dirty: &'h Injector<Block>,
     footprint: &'h Footprint,
+    panics: &'h Panics,
     /// Old means: mark epoch equals this
     epoch: u32,
     /// Parity of the current count
@@ -304,9 +309,9 @@ pub struct Releaser<'h> {
 
 impl<'h> Releaser<'h> {
     /// `decs`: the objects to decrement (header addresses). With `parallel_drop` false, objects brought to zero are finalized only on the caller's thread.
-    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
+    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, panics: &'h Panics, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
         let pending = (!parallel_drop).then(Injector::new);
-        Self { decs, dirty, footprint, epoch, parity, pending }
+        Self { decs, dirty, footprint, panics, epoch, parity, pending }
     }
 
     /// The calling thread first releases alone, up to [`SOLO_BUDGET`] objects; as in marking, others are woken only if work is left then, as many as a heap of `units` deserves.
@@ -314,9 +319,17 @@ impl<'h> Releaser<'h> {
     /// What an object released leads to stays with its thread, unlike in marking: a tree mostly lies in a few blocks, and threads that release neighbours fight over the same start bits.
     pub fn run(&self, pool: &Pool, units: usize) {
         let local = Worker::new_lifo();
-        for _ in 0..SOLO_BUDGET {
-            let Some(addr) = local.pop().or_else(|| self.steal(&local)) else { return };
-            self.one(addr, &local, None);
+        let mut left = SOLO_BUDGET;
+        let done = self.panics.through(|| {
+            while left > 0 {
+                left -= 1;
+                let Some(addr) = local.pop().or_else(|| self.steal(&local)) else { return true };
+                self.one(addr, &local, None);
+            }
+            false
+        });
+        if done {
+            return;
         }
         while let Some(addr) = local.pop() {
             self.decs.push(addr);
@@ -325,9 +338,9 @@ impl<'h> Releaser<'h> {
         let (len, done) = (team.len(), AtomicUsize::new(0));
         team.run(|me| {
             self.work(if me == 0 { None } else { self.pending.as_ref() });
-            // Those that are done stay until all are: the sweep that follows wants them, and waking them again costs more. On 8 cores of a busy machine a round over a heap of 100 MiB
-            // (young collection, concurrent marking, full collection) took 51 ms when they went to sleep at once and 42 ms so. For now they yield while they wait; they are to
-            // sleep after a short while, woken by the last one
+            // Those that are done stay awake until all are, for the sweep that follows. This is the one wait that does not sleep, because everything else tried was slower: a round over a
+            // heap of 100 MiB (young collection, concurrent marking, full collection) on 100 cores and more took 29 % longer when they slept until the last one was done, and 37 % longer when each
+            // went straight on to sweeping
             done.fetch_add(1, Ordering::AcqRel);
             let backoff = Backoff::new();
             while done.load(Ordering::Acquire) < len {
@@ -336,20 +349,24 @@ impl<'h> Releaser<'h> {
         });
         drop(team);
         let Some(pending) = &self.pending else { return };
-        loop {
-            match pending.steal() {
-                Steal::Success(addr) => self.free(core::ptr::with_exposed_provenance::<Header>(addr)),
-                Steal::Retry => {}
-                Steal::Empty => return,
+        self.panics.through(|| {
+            loop {
+                match pending.steal() {
+                    Steal::Success(addr) => self.free(core::ptr::with_exposed_provenance::<Header>(addr)),
+                    Steal::Retry => {}
+                    Steal::Empty => return,
+                }
             }
-        }
+        });
     }
 
     fn work(&self, defer: Option<&Injector<usize>>) {
         let local = Worker::new_lifo();
-        while let Some(addr) = local.pop().or_else(|| self.steal(&local)) {
-            self.one(addr, &local, defer);
-        }
+        self.panics.through(|| {
+            while let Some(addr) = local.pop().or_else(|| self.steal(&local)) {
+                self.one(addr, &local, defer);
+            }
+        });
     }
 
     fn steal(&self, local: &Worker<usize>) -> Option<usize> {
@@ -385,14 +402,14 @@ impl<'h> Releaser<'h> {
         }
     }
 
-    /// Finalize an object brought to zero, clear its start bit and record the dirty block.
+    /// Clear the start bit of an object brought to zero, record the dirty block and finalize the object, which may panic: last, so that nothing of it is left to do.
     fn free(&self, header: *const Header) {
         // SAFETY: as below, and not finalized yet
         self.footprint.small_died(unsafe { &*header }.bytes());
-        // SAFETY: count zero ⇒ no counted references and unreachable for mutators (see the module docs); only the thread that brought it to zero (or the caller it handed it to) touches it
-        unsafe { Header::finalize(header) };
         let block = Block::containing(header.cast());
         block.clear_start(header.cast());
         self.dirty.push(block);
+        // SAFETY: count zero ⇒ no counted references and unreachable for mutators (see the module docs); only the thread that brought it to zero (or the caller it handed it to) touches it
+        unsafe { Header::finalize(header) };
     }
 }

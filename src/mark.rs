@@ -1013,7 +1013,18 @@ impl<'g> Crew<'g> {
     }
 
     /// Worker `me` works until every worker is idle: pop its own first, steal when empty, and go idle to wait for the others when there is nothing to steal.
+    ///
+    /// When `scan` panics (a `Trace` of the user's), this worker counts as idle from then on, so that the others end and the panic is reported.
     pub fn drain(&self, me: usize, local: &Worker<usize>, mut scan: impl FnMut(usize)) {
+        struct Gone<'a>(&'a AtomicUsize);
+        impl Drop for Gone<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+        let _gone = Gone(&self.idle);
         loop {
             while let Some(item) = local.pop() {
                 scan(item);

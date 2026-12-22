@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossbeam_deque::{Injector, Steal};
-use crossbeam_utils::{Backoff, CachePadded};
+use crossbeam_utils::CachePadded;
 
 use crate::Handle;
 #[cfg(crossheap)]
@@ -55,9 +55,9 @@ use crate::shm::{Liveness, Process, REGION, Region, Registry, Space, WINDOW, WIN
 use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sink, Sweeper};
+use crate::sync::{Bell, Panics, Pool, SegVec};
 #[cfg(crossheap)]
 use crate::sync::{FutexWord, Retry, Stack};
-use crate::sync::{Pool, SegVec};
 use crate::{ScopeLocal, Trace};
 
 pub struct Heap<'heap> {
@@ -66,6 +66,10 @@ pub struct Heap<'heap> {
     /// Collect with at most this many threads
     /// Collector thread pool: threads start when a collection first needs them
     pool: Pool,
+    /// Where threads wait for `gate` to change
+    door: Bell,
+    /// Raised at the end of a sweep
+    panics: Panics,
     /// The epoch of the last completed marking (from 1; lines with older marks are free)
     epoch: u32,
     /// The epoch being marked concurrently; 0 = none
@@ -283,6 +287,8 @@ impl<'heap> Heap<'heap> {
         Self {
             _brand: PhantomData,
             pool: Pool::new(threads),
+            door: Bell::default(),
+            panics: Panics::default(),
             epoch: 1,
             marking: AtomicU32::new(0),
             gate: CachePadded::new(AtomicU64::new(0)),
@@ -520,12 +526,10 @@ impl<'heap> Heap<'heap> {
         }
         if self.marking.load(Ordering::Acquire) != 0 {
             self.gate.fetch_and(!REQUEST, Ordering::AcqRel);
+            self.door.ring();
             return false;
         }
-        let backoff = Backoff::new();
-        while self.gate.load(Ordering::Acquire) & !REQUEST != 0 {
-            backoff.snooze();
-        }
+        self.door.wait(|| self.gate.load(Ordering::Acquire) & !REQUEST == 0);
         // The epoch must be published only after scope is empty: otherwise a mutator that entered first and sees "marking" allocates black,
         // while an earlier mutator without the write barrier could still hang things under that black object, which is not traced again after the snapshot ⇒ missed marks
         self.marking.store(epoch, Ordering::Release);
@@ -543,6 +547,7 @@ impl<'heap> Heap<'heap> {
         // SAFETY: as above
         Marking::seed(&self.grey, &unsafe { self.handles.settle() }, epoch);
         self.gate.fetch_and(!REQUEST, Ordering::AcqRel);
+        self.door.ring();
         // The snapshot is all there is to mark: what is allocated from now on is black
         let team = self.pool.team(self.extent());
         Marking::new(team.len(), epoch, &self.grey).counting(Some(parity)).logging(&self.rc_log).run(&team);
@@ -624,7 +629,7 @@ impl<'heap> Heap<'heap> {
                 Steal::Retry => continue,
                 Steal::Empty => {}
             }
-            match self.sweeper.sweep_next_block(self.units.footprint()) {
+            match self.sweeper.sweep_next_block(self.units.footprint(), &self.panics) {
                 Some(Outcome::Usable(b)) => {
                     b.reused();
                     self.blocks.push(b);
@@ -831,17 +836,23 @@ impl<'heap> Heap<'heap> {
 
     /// Concurrent sweeping: on the collector pool, first finish the reference count decrements (cascading releases), then sweep the previous round's remaining blocks and large objects
     /// (mutators may run meanwhile and also sweep along); on return all of the previous round's dead objects are finalized.
+    ///
+    /// # Panics
+    ///
+    /// With what an object's destructor panicked with, here or in a mutator that swept along: once everything is swept, and the first one only.
     pub fn sweep_concurrently(&self) {
         let swept = !self.decs.is_empty() || !self.sweeper.is_done();
+        let parallel_drop = self.parallel_drop.load(Ordering::Relaxed);
         if !self.decs.is_empty() {
-            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(&self.pool, self.extent());
+            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), &self.panics, self.epoch, self.rc_parity.load(Ordering::Acquire), parallel_drop).run(&self.pool, self.extent());
         }
-        self.sweeper.finish(&self.pool, self, self.parallel_drop.load(Ordering::Relaxed));
+        self.sweeper.finish(&self.pool, self, parallel_drop);
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
         if swept {
             self.external_live.store(self.units.footprint().outside(), Ordering::Relaxed);
         }
         self.observe_su();
+        self.panics.raise();
     }
 
     /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
@@ -1401,6 +1412,10 @@ impl Sink for Heap<'_> {
     fn footprint(&self) -> &Footprint {
         self.units.footprint()
     }
+
+    fn panics(&self) -> &Panics {
+        &self.panics
+    }
 }
 
 impl Drop for Heap<'_> {
@@ -1412,7 +1427,8 @@ impl Drop for Heap<'_> {
         self.pages.set_warm_cap(usize::MAX);
         // Finish the previous round, then sweep once without marking using an epoch newer than any (even objects under concurrent marking count as dead): everything is finalized and every empty block goes back, none kept as spare
         self.sweeper.finish(&pool, self, parallel_drop);
-        let epoch = self.epoch.max(*self.marking.get_mut()).wrapping_add(1);
+        // The next epoch is not enough: a collection that a `Trace` ended with a panic has marked with it
+        let epoch = self.epoch.max(*self.marking.get_mut()).wrapping_add(2);
         let blocks = self.blocks.take();
         let large = self.large.take();
         while !matches!(self.available.steal(), Steal::Empty) {}
@@ -1424,6 +1440,10 @@ impl Drop for Heap<'_> {
         if !spare.is_null() {
             // SAFETY: from Box::into_raw
             drop(unsafe { Box::from_raw(spare) });
+        }
+        // A second panic would end the process
+        if !std::thread::panicking() {
+            self.panics.raise();
         }
     }
 }
@@ -1587,11 +1607,10 @@ struct Inside<'h, 'heap>(&'h Heap<'heap>);
 
 impl<'h, 'heap> Inside<'h, 'heap> {
     fn enter(heap: &'h Heap<'heap>) -> Self {
-        let backoff = Backoff::new();
         let mut word = heap.gate.load(Ordering::Acquire);
         loop {
             if word & REQUEST != 0 {
-                backoff.snooze();
+                heap.door.wait(|| heap.gate.load(Ordering::Acquire) & REQUEST == 0);
                 word = heap.gate.load(Ordering::Acquire);
                 continue;
             }
@@ -1605,7 +1624,10 @@ impl<'h, 'heap> Inside<'h, 'heap> {
 
 impl Drop for Inside<'_, '_> {
     fn drop(&mut self) {
-        self.0.gate.fetch_sub(1, Ordering::AcqRel);
+        // The last one out, and someone waits for that
+        if self.0.gate.fetch_sub(1, Ordering::AcqRel) == REQUEST | 1 {
+            self.0.door.ring();
+        }
     }
 }
 
@@ -2884,7 +2906,7 @@ impl Inner {
                 match Kind::from(self.state(i).kind.load(Ordering::Acquire)) {
                     Kind::Small => {
                         // SAFETY: marking is done and there are no mutators; the block holds public heap objects
-                        let (state, bytes, _) = unsafe { self.block(i).sweep::<PHeader>(epoch, None) };
+                        let (state, bytes, _) = unsafe { self.block(i).sweep::<PHeader>(epoch, &Panics::default(), None) };
                         live += bytes;
                         if matches!(state, State::Empty) {
                             empty.push(i);
