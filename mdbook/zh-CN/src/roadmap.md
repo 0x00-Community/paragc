@@ -14,9 +14,7 @@
 | 0.7.1 | 分配上限：`Heap::used`（堆占用的字节数）、`Heap::set_limit` / `Heap::on_limit` 与 `Scope::set_limit` / `Scope::used`，堆占用超过上限时调用钩子 |
 | 0.7.2 | 回收阈值：`Heap::set_collect_threshold`、`Heap::on_collect_needed`（该回收时每轮调一次，每次回收重新武装）、手动触发 `Heap::request_collect` / `Scope::request_collect`；`collect_if_needed` 用同一个阈值 |
 | 0.7.3 | 给 j8 的普通对象用的跨堆：`Shared::shareable`（逐个对象决定是否提升），指向留在私有堆的对象的边成为钉住的槽；`Scope::alloc_shared_handle`（句柄条目放在跨堆里，`Handle` / `HandleSlot` 是 `Shared`）；`alloc_handle_tail` / `alloc_shared_handle_tail`；`Heap::attach_cross_heap` 能接管原主人已不在的持久化跨堆 |
-
-尚未发布：存储单元（`src/storageunit.rs`）顶替字节上限。新增 `Heap::su_current`、`Heap::effective`、`Heap::watch_su`、`Heap::unwatch_su`、`Heap::set_su_level`；
-去掉 `Heap::set_limit`、`Heap::on_limit`、`Scope::set_limit`。
+| 0.8.0 | 存储单元顶替字节上限（不兼容的 API 改动）：`Heap::su_current`、`Heap::effective`、`Heap::watch_su` / `Heap::set_su_level` / `Heap::unwatch_su`；去掉 `Heap::set_limit`、`Heap::on_limit`、`Scope::set_limit`（[怎样迁移](storage-units.md)） |
 
 ## 接下来
 

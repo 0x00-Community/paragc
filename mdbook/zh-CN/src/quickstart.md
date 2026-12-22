@@ -2,7 +2,7 @@
 
 ```toml
 [dependencies]
-paragc = "0.7"
+paragc = "0.8"
 ```
 
 一个单链表，由根保住，在同一个 scope 里回收之后再求和：
