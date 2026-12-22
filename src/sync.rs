@@ -281,12 +281,17 @@ impl Bell {
         }
     }
 
-    /// Wake everybody who waits; they look again.
+    /// Wake everybody who waits; they look again. Only those on the list now: whoever is not ready goes back on it, and one who comes later sees the change without being woken.
     pub fn ring(&self) {
         fence(Ordering::SeqCst);
-        while !self.0.is_empty() {
-            if let Steal::Success(waiting) = self.0.steal() {
-                waiting.unpark();
+        for _ in 0..self.0.len() {
+            loop {
+                match self.0.steal() {
+                    Steal::Success(waiting) => waiting.unpark(),
+                    Steal::Retry => continue,
+                    Steal::Empty => return,
+                }
+                break;
             }
         }
     }
@@ -658,3 +663,7 @@ impl Retry {
         self.round += 1;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/bell.rs"]
+mod bell;

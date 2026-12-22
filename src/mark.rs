@@ -55,6 +55,8 @@ use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 /// `trace` must call [`Tracer::edge`] once for every directly held `ScopeLocal` / `Slot` (or call `trace` on the field); a missed one is a dangling pointer;
 /// `relocate` likewise calls [`Tracer::relocate`] once per edge (or `relocate` on the field), and the collector rewrites moved objects to their new address.
 /// `NO_EDGES` may be true only when the type really holds no `ScopeLocal`.
+///
+/// Neither may panic. A heap that is marked when one does is left half marked, and can only be dropped after that: collecting it or opening a scope panics.
 pub unsafe trait Trace: Send + Sync {
     /// The type holds no `ScopeLocal`: the collector need not trace it after marking
     const NO_EDGES: bool = false;
@@ -1019,12 +1021,10 @@ impl<'g> Crew<'g> {
         struct Gone<'a>(&'a AtomicUsize);
         impl Drop for Gone<'_> {
             fn drop(&mut self) {
-                if std::thread::panicking() {
-                    self.0.fetch_add(1, Ordering::AcqRel);
-                }
+                self.0.fetch_add(1, Ordering::AcqRel);
             }
         }
-        let _gone = Gone(&self.idle);
+        let gone = Gone(&self.idle);
         loop {
             while let Some(item) = local.pop() {
                 scan(item);
@@ -1036,9 +1036,11 @@ impl<'g> Crew<'g> {
             self.idle.fetch_add(1, Ordering::AcqRel);
             match self.wait(me, local) {
                 Some(item) => scan(item),
-                None => return,
+                None => break,
             }
         }
+        // Counted already
+        core::mem::forget(gone);
     }
 
     /// While idle, keep stealing with backoff; returns None once everyone is idle.
