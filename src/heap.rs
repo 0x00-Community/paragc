@@ -504,6 +504,11 @@ impl<'heap> Heap<'heap> {
         self.pool.get_or_init(|| Pool::new(self.threads))
     }
 
+    /// Blocks and large objects, swept or not: what the number of collector threads goes by ([`Pool::sized`]).
+    fn extent(&self) -> usize {
+        self.blocks.len() + self.large.len() + self.sweeper.unfinished()
+    }
+
     /// Concurrent marking: a short handshake at the start (wait until no thread is inside a scope, snapshot the roots); afterwards other threads scope as usual
     /// while this thread, using the collector pool, marks everything reachable from the roots (what the write barrier gathers meanwhile is left to the next [`Heap::collect`]).
     /// Does nothing and returns false when a round is already marking.
@@ -545,7 +550,8 @@ impl<'heap> Heap<'heap> {
         Marking::seed(&self.grey, &unsafe { self.handles.settle() }, epoch);
         self.gate.fetch_and(!REQUEST, Ordering::AcqRel);
         let pool = self.pool();
-        Marking::new(pool.threads(), epoch, &self.grey).counting(Some(parity)).logging(&self.rc_log).run(pool);
+        // The snapshot is all there is to mark: what is allocated from now on is black
+        Marking::new(pool.sized(self.extent()), epoch, &self.grey).counting(Some(parity)).logging(&self.rc_log).run(pool);
         true
     }
 
@@ -835,7 +841,7 @@ impl<'heap> Heap<'heap> {
         let pool = self.pool();
         let swept = !self.decs.is_empty() || !self.sweeper.is_done();
         if !self.decs.is_empty() {
-            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), pool.threads(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(pool);
+            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), pool.sized(self.extent()), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(pool);
         }
         self.sweeper.finish(pool, self, self.parallel_drop.load(Ordering::Relaxed));
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
