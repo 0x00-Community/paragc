@@ -30,6 +30,7 @@ use crossbeam_utils::{Backoff, CachePadded};
 use crate::layout::LARGE_MMAP;
 use crate::layout::{Block, Core, Finalize, GRANULE, Header, State};
 use crate::mark::{Tracer, TracerInternal};
+use crate::storageunit::Footprint;
 use crate::sync::Pool;
 
 /// A separately allocated large object (header pointer).
@@ -105,7 +106,8 @@ pub enum Outcome {
 pub trait Sink {
     fn block(&self, outcome: Outcome);
     fn large(&self, survivor: Large);
-    fn large_freed(&self, bytes: usize);
+    /// Where what dies is counted off
+    fn footprint(&self) -> &Footprint;
 }
 
 #[derive(Default)]
@@ -159,18 +161,19 @@ impl Sweeper {
     }
 
     /// Take an unswept block and sweep it. Returns None when there is nothing left to take. Call [`Sweeper::finished`] after handing out the result.
-    pub fn sweep_next_block(&self) -> Option<Outcome> {
-        let (b, state) = self.sweep_claimed(None)?;
+    pub fn sweep_next_block(&self, footprint: &Footprint) -> Option<Outcome> {
+        let (b, state) = self.sweep_claimed(footprint, None)?;
         Some(self.settle(b, state))
     }
 
     /// Take an unswept block and sweep it (`deferred`: see [`Block::sweep`]); returns the block and its state.
-    fn sweep_claimed(&self, deferred: Option<&mut Vec<usize>>) -> Option<(Block, State)> {
+    fn sweep_claimed(&self, footprint: &Footprint, deferred: Option<&mut Vec<usize>>) -> Option<(Block, State)> {
         let i = self.next_block.fetch_add(1, Ordering::AcqRel);
         let b = *self.blocks.get(i)?;
         // SAFETY: this round's marking is complete; the block was given to this taker only and nobody allocates into it before it is swept
-        let (state, live) = unsafe { b.sweep::<Header>(self.epoch, deferred) };
+        let (state, live, dead) = unsafe { b.sweep::<Header>(self.epoch, deferred) };
         self.live.fetch_add(live, Ordering::Relaxed);
+        footprint.small_died(dead);
         Some((b, state))
     }
 
@@ -218,7 +221,7 @@ impl Sweeper {
             self.pending.push(Pending::Large(l));
             return true;
         } else {
-            sink.large_freed(l.header().bytes());
+            sink.footprint().large_died(l.header().bytes());
             // SAFETY: this round's marking is complete and it is not marked ⇒ unreachable; this large object was given to this taker only
             unsafe { l.free() };
         }
@@ -230,7 +233,7 @@ impl Sweeper {
     /// the caller finalizes on the spot and handles a batch of pending items after each block.
     fn work(&self, sink: &impl Sink, defer: bool, caller: bool) {
         let mut dead = Vec::new();
-        while let Some((b, state)) = self.sweep_claimed(defer.then_some(&mut dead)) {
+        while let Some((b, state)) = self.sweep_claimed(sink.footprint(), defer.then_some(&mut dead)) {
             if defer {
                 self.pending.push(Pending::Block(b, state, core::mem::take(&mut dead)));
                 continue;
@@ -256,7 +259,7 @@ impl Sweeper {
                     sink.block(self.settle(b, state));
                 }
                 Steal::Success(Pending::Large(l)) => {
-                    sink.large_freed(l.header().bytes());
+                    sink.footprint().large_died(l.header().bytes());
                     // SAFETY: a large object judged dead, only on the pending list
                     unsafe { l.free() }
                 }
@@ -290,6 +293,7 @@ pub struct Releaser<'h> {
     decs: &'h Injector<usize>,
     /// Blocks in which objects were released (lines recomputed at the next pause)
     dirty: &'h Injector<Block>,
+    footprint: &'h Footprint,
     workers: usize,
     idle: CachePadded<AtomicUsize>,
     /// Old means: mark epoch equals this
@@ -302,9 +306,9 @@ pub struct Releaser<'h> {
 
 impl<'h> Releaser<'h> {
     /// With `parallel_drop` false, objects brought to zero are finalized only on the caller's thread.
-    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, workers: usize, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
+    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, workers: usize, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
         let pending = (!parallel_drop).then(Injector::new);
-        Self { decs, dirty, workers: workers.max(1), idle: CachePadded::new(AtomicUsize::new(0)), epoch, parity, pending }
+        Self { decs, dirty, footprint, workers: workers.max(1), idle: CachePadded::new(AtomicUsize::new(0)), epoch, parity, pending }
     }
 
     pub fn run(&self, pool: &Pool) {
@@ -380,6 +384,8 @@ impl<'h> Releaser<'h> {
 
     /// Finalize an object brought to zero, clear its start bit and record the dirty block.
     fn free(&self, header: *const Header) {
+        // SAFETY: as below, and not finalized yet
+        self.footprint.small_died(unsafe { &*header }.bytes());
         // SAFETY: count zero ⇒ no counted references and unreachable for mutators (see the module docs); only the thread that brought it to zero (or the caller it handed it to) touches it
         unsafe { Header::finalize(header) };
         let block = Block::containing(header.cast());

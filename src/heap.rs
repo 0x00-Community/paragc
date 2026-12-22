@@ -52,6 +52,7 @@ use crate::mark::Marking;
 use crate::mark::{Marker, Member};
 #[cfg(crossheap)]
 use crate::shm::{Liveness, Process, REGION, Region, Registry, Space, WINDOW, WINDOWS};
+use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sink, Sweeper};
 #[cfg(crossheap)]
 use crate::sync::{FutexWord, Retry, Stack};
@@ -124,22 +125,16 @@ pub struct Heap<'heap> {
     /// Bytes newly charged outside the heap since the last collection ([`Heap::charge_external`]): they make a collection due as `allocated` does,
     /// but are kept apart from it because they are not blocks (spare and warm blocks follow `allocated`)
     external_allocated: AtomicUsize,
-    /// Bytes of the large objects the heap holds now ([`Heap::used`]; its blocks are counted by [`Pages`])
-    large_bytes: AtomicUsize,
-    /// Bytes its objects own outside the heap now ([`Scope::charge_external`]); shared with the charges, which give their bytes back when dropped, on any thread
-    external: Arc<AtomicUsize>,
+    /// What the heap takes ([`Heap::su_current`], [`Heap::used`]) and the hooks watching it ([`Heap::watch_su`]); its blocks are counted by [`Pages`]
+    units: StorageUnits<'heap>,
     /// [`Heap::external`] when the last collection's sweep was done: the external bytes that survived it, for the growth policy
     external_live: AtomicUsize,
-    /// Held bytes past which taking a block or making a large object calls the limit hook once ([`Heap::set_limit`]); [`NO_LIMIT`] when disarmed
-    limit: AtomicUsize,
-    /// Called on the allocating thread when the held bytes first pass the limit ([`Heap::on_limit`])
-    on_limit: Option<LimitHook<'heap>>,
     /// Bytes newly taken since the last collection past which a collection is due ([`Heap::set_collect_threshold`]); [`AUTO_THRESHOLD`] for the growth policy of [`Heap::collect_if_needed`]
     threshold: AtomicUsize,
     /// The collect hook has not been called since the last collection ([`Heap::on_collect_needed`]); every collection arms it again
     collect_armed: AtomicBool,
     /// Called on the allocating thread when a collection becomes due, or on [`Heap::request_collect`] ([`Heap::on_collect_needed`])
-    on_collect: Option<LimitHook<'heap>>,
+    on_collect: Option<CollectHook<'heap>>,
     /// Blocks taken in each of the last [`WARM_CYCLES`] rounds (caps the warm pool of [`Pages`])
     recent: [usize; WARM_CYCLES],
     /// This collection was started by [`Heap::collect_if_needed`] (automatic, by allocation volume): only these keep a warm pool of [`Pages`]
@@ -195,51 +190,11 @@ impl From<u8> for YoungEvacuation {
     }
 }
 
-/// The hook [`Heap::on_limit`] installs.
-type LimitHook<'heap> = Box<dyn Fn() + Send + Sync + 'heap>;
-
-/// [`Heap::set_limit`] disarmed.
-const NO_LIMIT: usize = usize::MAX;
+/// The hook [`Heap::on_collect_needed`] installs.
+type CollectHook<'heap> = Box<dyn Fn() + Send + Sync + 'heap>;
 
 /// [`Heap::set_collect_threshold`] unset: the growth policy of [`Heap::collect_if_needed`] decides.
 const AUTO_THRESHOLD: usize = usize::MAX;
-
-/// Bytes an object owns outside its heap, counted by the heap ([`Heap::charge_external`]) until this is dropped. It holds no reference to the heap itself,
-/// only to its counter, so it can be dropped on any thread and outlive the heap.
-#[derive(Debug)]
-pub struct ExternalCharge {
-    counter: Arc<AtomicUsize>,
-    bytes: usize,
-}
-
-impl ExternalCharge {
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Take `other` into this charge, for memory that grew: both must be charged to the same heap.
-    ///
-    /// # Panics
-    ///
-    /// If `other` is charged to another heap.
-    pub fn merge(&mut self, mut other: Self) {
-        assert!(Arc::ptr_eq(&self.counter, &other.counter), "charges of two heaps cannot be merged");
-        self.bytes += core::mem::take(&mut other.bytes);
-    }
-
-    /// Give back `bytes` of this charge now (all of it at most), for memory that shrank.
-    pub fn release(&mut self, bytes: usize) {
-        let bytes = bytes.min(self.bytes);
-        self.counter.fetch_sub(bytes, Ordering::Relaxed);
-        self.bytes -= bytes;
-    }
-}
-
-impl Drop for ExternalCharge {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
 
 /// Why a `try_` allocation ([`Scope::try_alloc_tail`] and the others) was refused. Nothing was taken, registered or counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +238,8 @@ pub struct Stats {
     pub large: usize,
     /// Bytes charged with [`Scope::charge_external`] now
     pub external: usize,
+    /// Storage units in use now ([`Heap::su_current`])
+    pub su: SuUsage,
     pub collections: u64,
     /// How many of them were young collections
     pub young_collections: u64,
@@ -356,11 +313,8 @@ impl<'heap> Heap<'heap> {
             handles: RootTable::default(),
             allocated: AtomicUsize::new(0),
             external_allocated: AtomicUsize::new(0),
-            large_bytes: AtomicUsize::new(0),
-            external: Arc::new(AtomicUsize::new(0)),
+            units: StorageUnits::default(),
             external_live: AtomicUsize::new(0),
-            limit: AtomicUsize::new(NO_LIMIT),
-            on_limit: None,
             threshold: AtomicUsize::new(AUTO_THRESHOLD),
             collect_armed: AtomicBool::new(true),
             on_collect: None,
@@ -498,8 +452,10 @@ impl<'heap> Heap<'heap> {
         let marking = NonZeroU32::new(*self.marking.get_mut());
         let r = {
             // Even if the closure panics, the gathered start bits must be written: if they were missed, the next pause recomputing lines would take lines of live objects as free
-            let flush = FlushStarts(&tlab);
-            let mut s = Scope { heap: NonNull::from(&mut *self), tlab: NonNull::from(flush.0), exclusive: true, marking: Cell::new(marking), _brand: PhantomData };
+            let heap = NonNull::from(&mut *self);
+            // SAFETY: a field of the heap just borrowed
+            let flush = Flush(&tlab, unsafe { NonNull::new_unchecked(&raw mut (*heap.as_ptr()).units) });
+            let mut s = Scope { heap, tlab: NonNull::from(flush.0), exclusive: true, marking: Cell::new(marking), _brand: PhantomData };
             f(&mut s)
         };
         self.put_tlab(tlab);
@@ -520,12 +476,11 @@ impl<'heap> Heap<'heap> {
         tlab.adopt((self.id(), self.collections));
         // Concurrent marking starts only with no scopes open and ends only with the heap held exclusively, so it does not change within a shared scope
         let marking = NonZeroU32::new(self.marking.load(Ordering::Acquire));
-        let flush = FlushStarts(tlab);
+        let flush = Flush(tlab, NonNull::from(&self.units));
         let mut s = Scope { heap: NonNull::from(self), tlab: NonNull::from(flush.0), exclusive: false, marking: Cell::new(marking), _brand: PhantomData };
         f(&mut s)
     }
 
-    #[expect(clippy::unnecessary_box_returns, reason = "the spare buffer is kept as a raw Box pointer")]
     fn take_tlab(&self) -> Box<Tlab> {
         let spare = self.spare.swap(null_mut(), Ordering::AcqRel);
         if spare.is_null() {
@@ -657,7 +612,6 @@ impl<'heap> Heap<'heap> {
     /// Take a block for an allocation buffer: a swept one first; otherwise take an unswept one and sweep it on the spot (lazy sweeping), using it if possible; finally open a new one.
     fn acquire(&self) -> Block {
         self.allocated.fetch_add(BLOCK, Ordering::Relaxed);
-        self.check_limit();
         self.check_collect();
         loop {
             match self.available.steal() {
@@ -669,7 +623,7 @@ impl<'heap> Heap<'heap> {
                 Steal::Retry => continue,
                 Steal::Empty => {}
             }
-            match self.sweeper.sweep_next_block() {
+            match self.sweeper.sweep_next_block(self.units.footprint()) {
                 Some(Outcome::Usable(b)) => {
                     b.reused();
                     self.blocks.push(b);
@@ -690,7 +644,6 @@ impl<'heap> Heap<'heap> {
     /// otherwise open a new block.
     fn acquire_for(&self, bytes: usize) -> Block {
         self.allocated.fetch_add(BLOCK, Ordering::Relaxed);
-        self.check_limit();
         self.check_collect();
         let mut rejected = Vec::new();
         let mut found = None;
@@ -741,56 +694,72 @@ impl<'heap> Heap<'heap> {
         self.parallel_drop.store(on, Ordering::Relaxed);
     }
 
-    /// Arm the limit: once the heap holds more than `bytes` ([`Heap::used`]), the next block taken for allocation or large object made calls the hook set with
-    /// [`Heap::on_limit`] once, on the allocating thread, and disarms the limit (arm it again to hear of the next crossing). `None` disarms it.
-    /// Only taking a block or making a large object checks it, so allocation inside a block costs nothing more. Cross-heap allocation is not counted.
-    pub fn set_limit(&self, bytes: Option<usize>) {
-        self.limit.store(bytes.unwrap_or(NO_LIMIT), Ordering::Relaxed);
-    }
-
-    /// The hook [`Heap::set_limit`] calls. It runs inside an allocation, so it must not use the heap: set a flag for the runtime to act on.
-    pub fn on_limit(&mut self, hook: impl Fn() + Send + Sync + 'heap) {
-        self.on_limit = Some(Box::new(hook));
-    }
-
-    /// Bytes the heap holds now, what [`Heap::set_limit`] compares against: its blocks (32 KiB each), its large objects and the bytes its objects own outside
+    /// Bytes the heap holds now: its blocks (32 KiB each), its large objects and the bytes its objects own outside
     /// it ([`Heap::external`]). It goes down only when sweeping gives blocks back or frees large objects, or a charge is dropped, so it does not depend on which collection ran last.
     pub fn used(&self) -> usize {
-        self.pages.held() * BLOCK + self.large_bytes.load(Ordering::Relaxed) + self.external()
+        self.units.footprint().total(self.pages.held())
+    }
+
+    /// The storage units (128 KiB each) the heap takes now, worked out at each call: in all ([`Heap::used`]), and what its objects take of that. What scopes open on
+    /// other threads allocated since they last took a block is not in the latter yet.
+    pub fn su_current(&self) -> SuUsage {
+        self.units.footprint().usage(self.pages.held())
+    }
+
+    /// Bytes the heap's objects take now, headers and [`Heap::external`] included, without the free space in blocks that [`Heap::used`] counts. An object counts until
+    /// it is swept or released.
+    pub fn effective(&self) -> usize {
+        self.units.footprint().effective()
+    }
+
+    /// Call `hook` whenever `trigger` happens at one of `levels` (in units). `watch` is a number of the caller's choice that names it; a hook set under it before is
+    /// replaced. Any number of hooks can be set.
+    ///
+    /// Each level waits for its own change and goes on doing so until [`Heap::set_su_level`] turns it off; the event says which one it was. When usage passes several
+    /// at once, the hook is called for each, in the order they were given.
+    ///
+    /// Usage is looked at when a block is taken for allocation, a large object made, bytes charged, and a sweep finished ([`Heap::sweep_concurrently`], which every
+    /// collection but [`Heap::finish_marking`] and [`Heap::finish_young`] ends with), so allocation inside a block costs nothing more, and bytes given back by
+    /// dropping an [`ExternalCharge`] are seen at the next of these. The hook runs there, on that thread, so it must not use the heap: set a flag for the runtime to act on.
+    pub fn watch_su(&mut self, watch: u32, trigger: SuTrigger, levels: &[NonZeroUsize], hook: impl Fn(&SuEvent) + Send + Sync + 'heap) {
+        self.units.watch(watch, trigger, levels, hook, self.pages.held());
+    }
+
+    /// Move one level of the hook set under `watch` (`level` counts from 0 in the order they were given), which then waits for its change anew, or turn it off with
+    /// `None`. The other levels are left alone. False when there is no such hook or level.
+    pub fn set_su_level(&self, watch: u32, level: usize, su: Option<NonZeroUsize>) -> bool {
+        self.units.set_level(watch, level, su, self.pages.held())
+    }
+
+    /// Take the hook set under `watch` away, with all its levels, and drop it. False when there is no such hook. To revoke one level, or while scopes are open, use
+    /// [`Heap::set_su_level`] with `None`.
+    pub fn unwatch_su(&mut self, watch: u32) -> bool {
+        self.units.unwatch(watch)
+    }
+
+    fn observe_su(&self) {
+        self.units.observe(self.pages.held());
     }
 
     /// Bytes charged with [`Scope::charge_external`] and not yet given back.
     pub fn external(&self) -> usize {
-        self.external.load(Ordering::Relaxed)
+        self.units.footprint().external()
     }
 
     /// Charge `bytes` that an object of this heap owns outside it (a buffer's bytes): they count like a large object made now — in [`Heap::used`], against the
     /// limit and towards the next collection — until the returned charge is dropped. Dropping it (on any thread, also after the heap is gone) gives them back;
     /// keep it with the memory, so that finalizing the object gives the bytes back with it.
     pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
-        self.external.fetch_add(bytes, Ordering::Relaxed);
+        let charge = self.units.footprint().charge(bytes);
         self.external_allocated.fetch_add(bytes, Ordering::Relaxed);
-        self.check_limit();
         self.check_collect();
-        ExternalCharge { counter: Arc::clone(&self.external), bytes }
+        self.observe_su();
+        charge
     }
 
     /// Whether `charge` counts against this heap.
     pub fn is_charged(&self, charge: &ExternalCharge) -> bool {
-        Arc::ptr_eq(&self.external, &charge.counter)
-    }
-
-    fn check_limit(&self) {
-        let limit = self.limit.load(Ordering::Relaxed);
-        if limit == NO_LIMIT {
-            return;
-        }
-        if self.used() > limit
-            && self.limit.compare_exchange(limit, NO_LIMIT, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-            && let Some(hook) = &self.on_limit
-        {
-            hook();
-        }
+        self.units.footprint().is_charged(charge)
     }
 
     /// Set the collection threshold: once `bytes` were newly taken since the last collection (blocks taken for allocation, large objects made and bytes charged with
@@ -849,13 +818,14 @@ impl<'heap> Heap<'heap> {
         let pool = self.pool();
         let swept = !self.decs.is_empty() || !self.sweeper.is_done();
         if !self.decs.is_empty() {
-            Releaser::new(&self.decs, &self.dirty, pool.threads(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(pool);
+            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), pool.threads(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(pool);
         }
         self.sweeper.finish(pool, self, self.parallel_drop.load(Ordering::Relaxed));
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
         if swept {
             self.external_live.store(self.external(), Ordering::Relaxed);
         }
+        self.observe_su();
     }
 
     /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
@@ -863,9 +833,9 @@ impl<'heap> Heap<'heap> {
     fn publish_large(&self, p: NonNull<Header>, bytes: usize) {
         self.large.push(Large(p));
         self.allocated.fetch_add(bytes, Ordering::Relaxed);
-        self.large_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.check_limit();
+        self.units.footprint().large_made(bytes);
         self.check_collect();
+        self.observe_su();
     }
 
     /// The kind of the last collection; None before the first.
@@ -880,6 +850,7 @@ impl<'heap> Heap<'heap> {
             blocks: self.blocks.len(),
             large: self.large.len(),
             external: self.external(),
+            su: self.su_current(),
             collections: self.collections,
             young_collections: self.young_collections,
             evacuated_blocks: self.evacuated.0,
@@ -1381,8 +1352,8 @@ impl Sink for Heap<'_> {
         self.large.push(survivor);
     }
 
-    fn large_freed(&self, bytes: usize) {
-        self.large_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    fn footprint(&self) -> &Footprint {
+        self.units.footprint()
     }
 }
 
@@ -1402,6 +1373,7 @@ impl Drop for Heap<'_> {
         self.sweeper.start(epoch, blocks, large, 0, false);
         self.sweeper.finish(&pool, self, parallel_drop);
         debug_assert!(self.blocks.is_empty() && self.large.is_empty());
+        debug_assert_eq!(self.units.footprint().objects(), 0, "every object counted when made was counted off when it died");
         let spare = *self.spare.get_mut();
         if !spare.is_null() {
             // SAFETY: from Box::into_raw
@@ -1410,12 +1382,16 @@ impl Drop for Heap<'_> {
     }
 }
 
-/// When a scope ends (including by panic), write the start bits gathered by the allocation buffer into the blocks.
-struct FlushStarts<'a>(&'a Tlab);
+/// When a scope ends (including by panic), write the start bits gathered by the allocation buffer into the blocks and count the bytes it cut.
+///
+/// The account is kept as a pointer: collecting inside a scope borrows the heap mutably, which a reference held across it would not survive.
+struct Flush<'a, 'heap>(&'a Tlab, NonNull<StorageUnits<'heap>>);
 
-impl Drop for FlushStarts<'_> {
+impl Drop for Flush<'_, '_> {
     fn drop(&mut self) {
         self.0.flush_starts();
+        // SAFETY: the scope this ends borrows the heap, and nothing holds it mutably once the scope's closure has returned
+        unsafe { self.1.as_ref() }.footprint().small_made(self.0.cut());
     }
 }
 
@@ -1475,6 +1451,11 @@ impl Tlab {
         }
     }
 
+    /// Bytes of the objects cut since the last call.
+    fn cut(&self) -> usize {
+        self.main.cut() + self.overflow.cut()
+    }
+
     /// Bump-allocate `bytes` bytes (lines with marks older than `epoch` are free; take a block with `acquire` when no hole is left).
     /// Objects larger than a line that do not fit the main hole use the overflow cursor (its blocks come from `roomy(bytes)`: they must have a hole that fits), without discarding the rest of the main hole.
     fn bump(&self, bytes: usize, epoch: u32, acquire: impl Fn() -> Block, roomy: impl Fn(usize) -> Block) -> *mut u8 {
@@ -1494,15 +1475,32 @@ struct Bump {
     line: Cell<usize>,
     cursor: Cell<*mut u8>,
     limit: Cell<*mut u8>,
+    /// Where in the current hole the bytes not yet reported by [`Bump::cut`] begin, and those cut from earlier holes
+    unreported: Cell<*mut u8>,
+    earlier: Cell<usize>,
 }
 
 impl Default for Bump {
     fn default() -> Self {
-        Self { block: Cell::default(), line: Cell::default(), cursor: Cell::new(null_mut()), limit: Cell::new(null_mut()) }
+        Self { block: Cell::default(), line: Cell::default(), cursor: Cell::new(null_mut()), limit: Cell::new(null_mut()), unreported: Cell::new(null_mut()), earlier: Cell::default() }
     }
 }
 
 impl Bump {
+    /// Bytes cut since the last call.
+    fn cut(&self) -> usize {
+        let cursor = self.cursor.get();
+        self.earlier.take() + (cursor.addr() - self.unreported.replace(cursor).addr())
+    }
+
+    /// Go on in the hole from `start` to `end`.
+    fn enter(&self, start: *mut u8, end: *mut u8) {
+        self.earlier.set(self.cut());
+        self.cursor.set(start);
+        self.unreported.set(start);
+        self.limit.set(end);
+    }
+
     /// Cut it from the current hole if it fits.
     fn fit(&self, bytes: usize) -> Option<*mut u8> {
         let cursor = self.cursor.get();
@@ -1522,14 +1520,12 @@ impl Bump {
                 && let Some((start, end)) = b.hole(self.line.get(), epoch)
             {
                 self.line.set(end);
-                self.cursor.set(b.line(start));
-                self.limit.set(b.line(end));
+                self.enter(b.line(start), b.line(end));
                 continue;
             }
             self.block.set(Some(acquire()));
             self.line.set(Block::FIRST_LINE);
-            self.cursor.set(null_mut());
-            self.limit.set(null_mut());
+            self.enter(null_mut(), null_mut());
         }
     }
 }
@@ -1653,14 +1649,30 @@ impl<'heap> Scope<'heap, '_> {
         self.marking.get().is_some()
     }
 
-    /// [`Heap::set_limit`] from inside a scope, to arm the limit again while mutators run.
-    pub fn set_limit(&self, bytes: Option<usize>) {
-        self.heap().set_limit(bytes);
-    }
-
     /// [`Heap::used`] from inside a scope.
     pub fn used(&self) -> usize {
         self.heap().used()
+    }
+
+    /// [`Heap::su_current`] from inside a scope, with everything this scope allocated.
+    pub fn su_current(&self) -> SuUsage {
+        self.count_cut();
+        self.heap().su_current()
+    }
+
+    /// [`Heap::effective`] from inside a scope, with everything this scope allocated.
+    pub fn effective(&self) -> usize {
+        self.count_cut();
+        self.heap().effective()
+    }
+
+    fn count_cut(&self) {
+        self.heap().units.footprint().small_made(self.tlab().cut());
+    }
+
+    /// [`Heap::set_su_level`] from inside a scope.
+    pub fn set_su_level(&self, watch: u32, level: usize, su: Option<NonZeroUsize>) -> bool {
+        self.heap().set_su_level(watch, level, su)
     }
 
     /// [`Heap::external`] from inside a scope.
@@ -1726,6 +1738,7 @@ impl<'heap> Scope<'heap, '_> {
         // SAFETY: exclusive: the scope chain holds the heap mutably and &mut self ends every ScopeLocal; the buffer belongs to this thread
         let (heap, tlab) = unsafe { (self.heap.as_mut(), self.tlab.as_mut()) };
         tlab.flush_starts();
+        heap.units.footprint().small_made(tlab.cut());
         let r = f(heap);
         tlab.adopt((heap.id(), heap.collections));
         self.marking.set(NonZeroU32::new(*heap.marking.get_mut()));
@@ -1872,7 +1885,13 @@ impl<'heap> Scope<'heap, '_> {
 
     fn alloc_small(&self, bytes: usize) -> *mut u8 {
         let heap = self.heap();
-        let p = self.tlab().bump(bytes, heap.epoch, || heap.acquire(), |need| heap.acquire_for(need));
+        let taking = |take: &dyn Fn() -> Block| {
+            heap.units.footprint().small_made(self.tlab().cut());
+            let b = take();
+            heap.observe_su();
+            b
+        };
+        let p = self.tlab().bump(bytes, heap.epoch, || taking(&|| heap.acquire()), |need| taking(&|| heap.acquire_for(need)));
         self.tlab().note_start(p);
         p
     }
@@ -2802,7 +2821,7 @@ impl Inner {
                 match Kind::from(self.state(i).kind.load(Ordering::Acquire)) {
                     Kind::Small => {
                         // SAFETY: marking is done and there are no mutators; the block holds public heap objects
-                        let (state, bytes) = unsafe { self.block(i).sweep::<PHeader>(epoch, None) };
+                        let (state, bytes, _) = unsafe { self.block(i).sweep::<PHeader>(epoch, None) };
                         live += bytes;
                         if matches!(state, State::Empty) {
                             empty.push(i);

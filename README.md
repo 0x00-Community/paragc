@@ -49,7 +49,7 @@ Where the code does not meet principle 1 yet:
 | 🔒 **Exclusive by borrowing** | `Heap::collect(&mut self)` cannot overlap a `scope`: the borrow checker is the stop-the-world, so there is no safepoint protocol and no lock. |
 | 🌊 **Concurrent marking** | `Heap::mark_concurrently(&self)` marks while mutators keep running (a snapshot-at-the-beginning barrier on `Slot` writes, new objects allocated black). Mutators wait only for a brief handshake at the start. |
 | 🧹 **Concurrent sweeping** | `Heap::finish_marking(&mut self)` only finishes marking and hands the blocks to the sweeper; mutators sweep a block themselves when they need one (lazy sweeping) while `Heap::sweep_concurrently(&self)` sweeps the rest on the pool. With both, the pause is just draining the grey queue. Destructors run in parallel on all collector threads by default; `Heap::set_parallel_drop(false)` runs them only on the thread that called the collection / `sweep_concurrently` (finding the dead and recomputing lines stay parallel), for destructors that free memory the mutator thread allocated, where cross-thread frees make the allocator contend. |
-| 🚧 **Allocation limit** | `Heap::set_limit(Some(bytes))` arms a limit on the bytes the heap holds (its blocks plus its large objects, `Heap::used`); the first block taken or large object made past it calls the `Heap::on_limit` hook once, on the allocating thread, and disarms the limit. Only taking blocks checks it, so allocation inside a block costs nothing more. Runtimes use it to stop JS that grows past a heap limit; cross-heap allocation is not counted. |
+| 📐 **Storage units** | A heap knows what it takes, in units of 128 KiB: all it holds, and what its objects use of that. Hooks tell the host when usage rises to a level, falls below one, or grows too fast. [More below](#-storage-units). |
 | ⏰ **Collection threshold** | `Heap::set_collect_threshold(Some(bytes))` sets how many bytes newly taken since the last collection make one due (by default the growth policy of `collect_if_needed`: live bytes × `GROWTH`). The first block taken or large object made past it calls the `Heap::on_collect_needed` hook once, on the allocating thread, and `Heap::request_collect()` calls it from any thread; every collection arms it again, and `collect_if_needed` uses the same threshold. paragc keeps no safepoints of its own: the hook tells the runtime above, which collects at its next safe point. |
 | 🏃 **Parallel collection** | A persistent pool per heap (threads park between collections). Marking: one crossbeam work-stealing deque per worker, stealing in batches. Sweeping, destructors included: blocks handed out in batches to the same workers. |
 | 🏷️ **Branded handles** | `ScopeLocal<'heap, 'scope, T>` cannot escape the `scope` closure. `ScopeGlobal<'heap, 'heap, B>` handles carry no lifetime and can be stored anywhere and sent across threads. |
@@ -100,6 +100,78 @@ let sum = Heap::new(threads, |mut heap| {
 });
 assert_eq!(sum, 999 * 1000 / 2);
 ```
+
+## 📐 Storage units
+
+A heap accounts for its memory in **storage units (SU)** of 128 KiB, so a host can sell memory by the unit and hear about it
+in time. `heap.su_current()` gives two numbers, worked out at each call and rounded up:
+
+| | What it is | In bytes |
+| --- | --- | --- |
+| `total` | everything the heap holds: whole blocks with their holes and spares, large objects, bytes charged with `charge_external` | `heap.used()` |
+| `effective` | what its objects take of that, without free space and fragmentation; garbage counts until it is collected | `heap.effective()` |
+
+`heap.watch_su(number, trigger, &levels, hook)` calls a hook on a change in either of them, at each of its levels (`su`) apart. The
+event says which level it was. Any number of hooks can be set, each with any number of levels:
+
+| `SuEdge` | Called when usage |
+| --- | --- |
+| `Rising` | rises to `su` or more |
+| `Falling` | falls below `su` |
+| `Growth { within }` | grows by `su` or more within that time |
+
+A heap with a warning level and a limit, whose garbage does not count against it:
+
+```rust
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use paragc::{Heap, SuEdge, SuMeasure, SuTrigger, Trace};
+
+#[derive(Trace)]
+struct Page([u64; 128]);
+
+/// The host's number for this hook
+const USAGE: u32 = 1;
+/// What the program may take: 64 units, 8 MiB
+const PAID: usize = 64;
+/// Warn at 48 units, act on the first one past the limit
+const LEVELS: [NonZeroUsize; 2] = [NonZeroUsize::new(48).unwrap(), NonZeroUsize::new(PAID + 1).unwrap()];
+
+Heap::new(NonZeroUsize::MIN, |mut heap| {
+    let [low, over] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let flags = [Arc::clone(&low), Arc::clone(&over)];
+    // The hook runs inside an allocation: it only sets a flag, one for each level
+    heap.watch_su(USAGE, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, &LEVELS, move |event| {
+        flags[event.level].store(true, Ordering::Relaxed);
+    });
+
+    heap.scope(|s| {
+        for _ in 0..20_000 {
+            let _ = s.alloc(Page([0; 128]));
+            // The runtime's safe point: nothing is held here but roots
+            if low.swap(false, Ordering::Relaxed) {
+                // Running low: tell the buyer, or collect early
+            }
+            if over.swap(false, Ordering::Relaxed) {
+                s.shrink();
+                assert!(s.su_current().total <= PAID, "still over: stop the program, or sell it more units");
+            }
+        }
+    });
+});
+```
+
+- Hooks run inside an allocation or a collection: they **must not use the heap**. Set a flag and act at a safe point.
+- Hooks stay set. `set_su_level(number, level, Some(su))` moves one level, `None` revokes it; both also work inside a scope. `unwatch_su(number)` takes a hook away
+  with all its levels.
+- Usage is looked at when a block is taken, a large object made, bytes charged and a sweep finished, never per object.
+- Nothing is refused and nothing collected on its own: what a level means is the host's decision.
+- Objects in a cross-heap are not counted.
+
+The book has [a chapter on it](https://paragc.app238.com/storage-units.html): what exactly counts, when each trigger is called again, and
+how to move from `set_limit`, which storage units replace.
 
 ## 🧠 How it works
 
@@ -199,7 +271,8 @@ Work-stealing deques and backoff come from [crossbeam](https://github.com/crossb
 | `young_evacuation_moves_survivors` | A young chain on an old holder's slot and one on a root (garbage in between): `Full` moves all of it and slot and root follow; `SkipRemembered` keeps the slot's direct target in place and moves the rest; `Off` moves nothing; values unchanged, and reference counting still frees everything afterwards |
 | `medium_objects_overflow_without_wasting_holes` | Small and medium objects in turn while blocks only have one-line holes: the small ones fill the old holes and the new blocks are just enough for the medium ones |
 | `shrink_keeps_objects_and_reuses_lines` | After `shrink` returns free lines to the system, live objects are intact and allocating into those lines again works |
-| `crossing_calls_the_hook_once` · `arming_again_inside_a_scope` · `a_large_object_crosses_too` · `no_limit_no_hook` · `crossing_after_a_young_collection` · `crossing_while_sweeping_lazily` · `used_drops_when_blocks_go_back` | The allocation limit: one hook call per crossing, armed again from inside a scope, large objects count, nothing without a limit; old objects still count after a young collection and while a full one sweeps lazily; the count drops once blocks go back |
+| `units_round_up` · `fragmentation_is_in_the_total_and_not_in_the_effective_measure` · `large_objects_count_in_both_until_they_die` · `shared_scopes_count_what_every_thread_made` · `total_drops_when_blocks_go_back` | Storage units: rounding; the effective measure exact to the byte across allocation, young and full collections and evacuation while the total keeps the holes; large objects; several threads; blocks given back |
+| `rising_is_told_once_per_crossing` · `rising_after_a_young_collection` · `rising_while_sweeping_lazily` · `a_large_object_rises_too` · `falling_is_told_once_per_crossing` · `a_collection_makes_usage_fall` · `growth_is_told_when_it_is_fast` · `slow_growth_and_one_big_step_after_a_pause` · `levels_move_and_hooks_are_replaced_and_turned_off` · `each_level_of_a_hook_is_told_apart` · `levels_fall_and_grow_apart_too` · `one_level_moves_and_the_others_stay` · `a_hook_taken_away_is_dropped_and_silent` · `threads_that_cross_together_make_one_call` · `hooks_own_what_they_captured` | Hooks on storage units: one call per crossing in each direction and none the other way; old objects still count after a young collection and during a lazy sweep; fast growth told, slow growth not; levels moved, hooks replaced and off; several levels on one hook, each apart; one call when threads cross together |
 | `due_calls_the_hook_once` · `every_collection_arms_it_again` · `collecting_inside_the_scope_arms_it_again` · `collect_if_needed_follows_the_threshold` · `the_growth_policy_without_a_threshold` · `a_large_object_counts` · `a_request_calls_the_hook_once_per_round` · `no_hook_no_call` | The collection threshold: one hook call per round, armed again by full, young and in-scope collections; `collect_if_needed` collects at the same threshold and not below it; with no threshold the growth policy decides; large objects count; a request calls the hook once per round; nothing without a hook |
 | `serial_drop_stays_on_the_caller` | With parallel drop off, objects freed by reference counting, young / full sweeps and heap drop are all destroyed on the caller thread, none missing |
 | `promoted_slots_remember_young_values` | A holder promoted by a young collection before the first full one: a young leaf written into it afterwards survives the next young collection |

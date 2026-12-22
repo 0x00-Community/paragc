@@ -24,6 +24,7 @@
 - [Bit layouts](bits.md)
 - [Why object addresses change](moving.md)
 - [Allocation](allocation.md)
+- [Storage units](storage-units.md)
 - [Marking and the thread pool](marking.md)
 - [Sweeping](sweeping.md)
 - [Concurrent marking and sweeping](concurrent.md)

@@ -5,7 +5,7 @@ the heap and uses it: it can allocate, read, write and collect.
 
 ```toml
 [dependencies]
-paragc = { version = "0.6", features = ["crossheap"] }
+paragc = { version = "0.8", features = ["crossheap"] }
 ```
 
 The feature exists only on **Linux**. On macOS and Windows it compiles to nothing, and only the private heap is there.

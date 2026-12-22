@@ -2,7 +2,7 @@
 
 ```toml
 [dependencies]
-paragc = "0.7"
+paragc = "0.8"
 ```
 
 A linked list, kept by a root, summed after a collection in the same scope:

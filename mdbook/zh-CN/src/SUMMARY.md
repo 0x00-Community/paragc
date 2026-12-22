@@ -24,6 +24,7 @@
 - [比特布局](bits.md)
 - [对象地址为什么会变](moving.md)
 - [分配](allocation.md)
+- [存储单元（SU）](storage-units.md)
 - [标记与线程池](marking.md)
 - [清扫](sweeping.md)
 - [并发标记与并发清扫](concurrent.md)

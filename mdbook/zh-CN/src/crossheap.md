@@ -4,7 +4,7 @@
 
 ```toml
 [dependencies]
-paragc = { version = "0.6", features = ["crossheap"] }
+paragc = { version = "0.8", features = ["crossheap"] }
 ```
 
 这个 feature 只在 **Linux** 上存在。在 macOS 和 Windows 上它什么都不编，只有私有堆。feature 打开且目标是 Linux 时，

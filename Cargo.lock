@@ -28,6 +28,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "functable"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c904dffad89b1c5e8fc3acdf47b45dc8de5c436f3f9ed1f169586c40a3e4762"
+dependencies = [
+ "functable-macros",
+]
+
+[[package]]
+name = "functable-macros"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48b794111029d5454e2189a00b410a9bb264f847c49a88ae8668f8001cff367c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -35,17 +55,18 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "paragc"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+ "functable",
  "libc",
  "paragc-macros",
 ]
 
 [[package]]
 name = "paragc-macros"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",

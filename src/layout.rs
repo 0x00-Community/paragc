@@ -675,11 +675,13 @@ impl Block {
         Some((start, end))
     }
 
-    /// Sweep: finalize (through `K`) the objects not marked with this round's epoch (moved ones are not finalized), clear their start bits, and return the block's state and live bytes.
+    /// Sweep: finalize (through `K`) the objects not marked with this round's epoch (moved ones are not finalized), clear their start bits, and return the block's state, its live bytes, and the bytes that
+    /// left the heap with the dead (and with objects promoted into a cross-heap).
     /// With `deferred`, dead objects are not finalized on the spot but their header addresses are put there (the caller must finalize them before handing the block out).
     /// SAFETY (caller): marking is done and no mutator uses this block; the block's object headers are of the kind `K` knows.
-    pub unsafe fn sweep<K: Finalize>(self, epoch: u32, mut deferred: Option<&mut Vec<usize>>) -> (State, usize) {
+    pub unsafe fn sweep<K: Finalize>(self, epoch: u32, mut deferred: Option<&mut Vec<usize>>) -> (State, usize, usize) {
         let mut live = 0;
+        let mut gone = 0;
         self.prefetch_headers();
         for (w, word) in self.meta().starts.iter().enumerate() {
             let mut bits = word.load(Ordering::Relaxed);
@@ -693,9 +695,16 @@ impl Block {
                 if h.is_forwarded() {
                     // The live one is the moved copy; the old one only has its start bit cleared
                     dead |= 1 << bit;
+                    // Promoted into a cross-heap: it left this heap
+                    #[cfg(crossheap)]
+                    // SAFETY: only private objects, whose header is a `Header`, are ever forwarded
+                    if crate::shm::Region::holds_fixed(unsafe { &*header.cast::<Header>() }.forwardee().addr()) {
+                        gone += h.bytes();
+                    }
                 } else if h.is_marked(epoch) {
                     live += h.bytes();
                 } else {
+                    gone += h.bytes();
                     match deferred.as_deref_mut() {
                         Some(list) => list.push(header.expose_provenance()),
                         // SAFETY: not marked ⇒ unreachable from the roots, nobody uses it again
@@ -717,7 +726,7 @@ impl Block {
         };
         self.meta().live.store(u32::try_from(live).unwrap_or(REUSED - 1), Ordering::Relaxed);
         self.meta().evacuate.store(false, Ordering::Relaxed);
-        (state, live)
+        (state, live, gone)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Bytes objects own outside the heap: charged, they count in `used`, against the limit and towards the next collection, and dropping the charge gives them back.
+//! Bytes objects own outside the heap: charged, they count in `used` and towards the next collection, and dropping the charge gives them back.
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,19 +78,6 @@ fn surviving_charged_bytes_raise_the_threshold() {
             heap.collect_if_needed();
         }
         assert_eq!(heap.stats().collections, before, "16 MiB of churn beside 128 MiB kept does not collect");
-        drop(kept);
-    });
-}
-
-#[test]
-fn charged_bytes_cross_the_limit() {
-    Heap::new(THREADS, |mut heap| {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&calls);
-        heap.on_limit(move || _ = seen.fetch_add(1, Ordering::Relaxed));
-        heap.set_limit(Some(heap.used() + 32 * MIB));
-        let kept: Vec<ScopeGlobal<'_, '_, BufferB>> = heap.scope(|s| (0..5).map(|_| s.global(buffer(s, 8 * MIB))).collect());
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "the charge past the limit called the hook");
         drop(kept);
     });
 }
