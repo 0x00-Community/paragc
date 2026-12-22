@@ -2,7 +2,7 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Barrier};
+use std::sync::{self, Arc, Barrier, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -285,5 +285,39 @@ fn heaps_that_hold_each_other_are_collected_in_turn() {
                 assert_eq!((a.effective(), b.effective()), (0, 0));
             });
         });
+    });
+}
+
+/// A hook cannot reach its heap: the heap is borrowed while it is set. A runtime that gets around this and allocates in a hook, or asks for a collection there, is
+/// not told again from inside, ends, and loses nothing.
+#[test]
+fn a_hook_that_uses_its_heap_all_the_same() {
+    ends(|threads| {
+        let (home, told) = (Arc::new(OnceLock::<sync::Weak<Heap<'static>>>::new()), Arc::new(AtomicUsize::new(0)));
+        // SAFETY: only this heap's references are used with it
+        let mut heap = unsafe { Heap::new_unchecked(threads) };
+        let depth = AtomicUsize::new(0);
+        let (reach, seen) = (Arc::clone(&home), Arc::clone(&told));
+        let within = move || {
+            let Some(heap) = reach.get().and_then(sync::Weak::upgrade) else { return };
+            seen.fetch_add(1, Ordering::Relaxed);
+            assert!(depth.fetch_add(1, Ordering::AcqRel) < 64, "hooks inside hooks");
+            let kept = heap.scope_shared(|s| list(s, 100, None));
+            heap.scope_shared(|s| assert_eq!(length(s, &kept), 100));
+            heap.request_collect();
+            depth.fetch_sub(1, Ordering::AcqRel);
+        };
+        let within = Arc::new(within);
+        let again = Arc::clone(&within);
+        heap.on_collect_needed(move || within());
+        heap.watch_su(0, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, &[1, 8, 64].map(|su| NonZeroUsize::new(su).unwrap()), move |_| again());
+        heap.set_collect_threshold(NonZeroUsize::new(1 << 20));
+        let heap = Arc::new(heap);
+        home.set(Arc::downgrade(&heap)).expect("set once");
+        let kept = heap.scope_shared(|s| list(s, 200_000, None));
+        let mut heap = Arc::into_inner(heap).expect("the hooks hold it weakly");
+        heap.collect();
+        heap.scope(|s| assert_eq!(length(s, &kept), 200_000));
+        assert!(told.load(Ordering::Relaxed) >= 3);
     });
 }

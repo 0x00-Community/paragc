@@ -97,3 +97,15 @@ fn carry_out_between_inner_scopes() {
         });
     });
 }
+
+/// Other threads may hold direct pointers
+#[test]
+#[should_panic(expected = "a shared scope cannot collect")]
+fn collecting_in_a_shared_scope_is_refused() {
+    Heap::new(THREADS, |heap| {
+        heap.scope_shared(|s| {
+            let _ = s.alloc(Node { value: 0, next: None.into(), tag: Counted(Arc::default()) });
+            s.collect();
+        });
+    });
+}

@@ -780,7 +780,13 @@ impl<'heap> Heap<'heap> {
 
     /// The hook called when a collection becomes due: the first block taken for allocation or large object made past the threshold calls it once, on the allocating thread,
     /// and so does [`Heap::request_collect`]. It is not called again until a collection runs; every collection arms it again. It runs inside an allocation, so it must not use
-    /// the heap: set a flag for the runtime to collect at its next safe point.
+    /// the heap: set a flag for the runtime to collect at its next safe point. The compiler does not let the heap into a hook of its own:
+    ///
+    /// ```compile_fail
+    /// paragc::Heap::new(std::num::NonZeroUsize::MIN, |mut heap| {
+    ///     heap.on_collect_needed(|| heap.collect());
+    /// });
+    /// ```
     pub fn on_collect_needed(&mut self, hook: impl Fn() + Send + Sync + 'heap) {
         self.on_collect = Some(Box::new(hook));
     }
@@ -1601,6 +1607,19 @@ impl Drop for Inside<'_, '_> {
 ///     s.collect();
 ///     x.0
 /// }));
+/// ```
+///
+/// nor does it leave its scope without a root:
+///
+/// ```compile_fail
+/// use paragc::{Heap, Trace};
+/// #[derive(Trace)]
+/// struct X(u64);
+/// Heap::new(std::num::NonZeroUsize::MIN, |mut heap| {
+///     let x = heap.scope(|s| s.alloc(X(1)));
+///     heap.collect();
+///     x.0
+/// });
 /// ```
 ///
 /// and objects of two heaps never mix:

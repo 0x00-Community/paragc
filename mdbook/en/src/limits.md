@@ -12,7 +12,6 @@ cross-heaps.
 - **Address-indexed structures** must stay young while they point at young objects (see [Young collections](young.md)).
 - **Storage units leave out** cross-heap objects and the collector's own tables, and a level is a whole unit of 128 KiB
   (see [Storage units](storage-units.md)).
-- **One flaky test**: `gc::background_release_while_mutating` in release builds.
 
 ## Cross-heaps
 
