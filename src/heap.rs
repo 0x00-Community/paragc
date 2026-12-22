@@ -28,12 +28,13 @@ use core::time::Duration;
 use std::fs::File;
 #[cfg(crossheap)]
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 #[cfg(crossheap)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossbeam_deque::{Injector, Steal};
-use crossbeam_utils::{Backoff, CachePadded};
+use crossbeam_utils::CachePadded;
 
 use crate::Handle;
 #[cfg(crossheap)]
@@ -55,9 +56,9 @@ use crate::shm::{Liveness, Process, REGION, Region, Registry, Space, WINDOW, WIN
 use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sink, Sweeper};
+use crate::sync::{Bell, Panics, Pool, SegVec};
 #[cfg(crossheap)]
 use crate::sync::{FutexWord, Retry, Stack};
-use crate::sync::{Pool, SegVec};
 use crate::{ScopeLocal, Trace};
 
 pub struct Heap<'heap> {
@@ -66,6 +67,12 @@ pub struct Heap<'heap> {
     /// Collect with at most this many threads
     /// Collector thread pool: threads start when a collection first needs them
     pool: Pool,
+    /// Where threads wait for `gate` to change
+    door: Bell,
+    /// Raised at the end of a sweep
+    panics: Panics,
+    /// Marking began and did not end, because a `Trace` panicked: some objects are marked whose edges nobody followed. (Set as well while the heap is held for marking, when nobody can look)
+    broken: AtomicBool,
     /// The epoch of the last completed marking (from 1; lines with older marks are free)
     epoch: u32,
     /// The epoch being marked concurrently; 0 = none
@@ -283,6 +290,9 @@ impl<'heap> Heap<'heap> {
         Self {
             _brand: PhantomData,
             pool: Pool::new(threads),
+            door: Bell::default(),
+            panics: Panics::default(),
+            broken: AtomicBool::new(false),
             epoch: 1,
             marking: AtomicU32::new(0),
             gate: CachePadded::new(AtomicU64::new(0)),
@@ -446,6 +456,7 @@ impl<'heap> Heap<'heap> {
     /// Open a scope holding the heap exclusively: allocate, derive smaller scopes, and collect inside it ([`Scope::collect`]).
     /// Objects allocated in it survive the scope only if they hang from a [`ScopeGlobal`] (directly or indirectly).
     pub fn scope<R>(&mut self, f: impl for<'life> FnOnce(&mut Scope<'heap, 'life>) -> R) -> R {
+        self.check_whole();
         let mut tlab = self.take_tlab();
         tlab.adopt((self.id(), self.collections));
         let marking = NonZeroU32::new(*self.marking.get_mut());
@@ -471,6 +482,7 @@ impl<'heap> Heap<'heap> {
 
     /// As [`Heap::scope_shared`], but with the caller's own allocation buffer (a thread that opens scopes repeatedly keeps it, saving a new block every time).
     pub fn scope_shared_in<R>(&self, tlab: &mut Tlab, f: impl for<'life> FnOnce(&mut Scope<'heap, 'life>) -> R) -> R {
+        self.check_whole();
         let _inside = Inside::enter(self);
         tlab.adopt((self.id(), self.collections));
         // Concurrent marking starts only with no scopes open and ends only with the heap held exclusively, so it does not change within a shared scope
@@ -511,6 +523,7 @@ impl<'heap> Heap<'heap> {
     pub fn mark_concurrently(&self) -> bool {
         #[cfg(crossheap)]
         assert!(self.cross.is_none(), "concurrent marking is not supported with a cross-heap attached");
+        self.check_whole();
         // The previous round judges death as "epoch ≠ this round", so it must be fully swept before the new round marks live objects with a newer epoch
         self.sweep_concurrently();
         let epoch = self.next_epoch();
@@ -520,12 +533,10 @@ impl<'heap> Heap<'heap> {
         }
         if self.marking.load(Ordering::Acquire) != 0 {
             self.gate.fetch_and(!REQUEST, Ordering::AcqRel);
+            self.door.ring();
             return false;
         }
-        let backoff = Backoff::new();
-        while self.gate.load(Ordering::Acquire) & !REQUEST != 0 {
-            backoff.snooze();
-        }
+        self.door.wait(|| self.gate.load(Ordering::Acquire) & !REQUEST == 0);
         // The epoch must be published only after scope is empty: otherwise a mutator that entered first and sees "marking" allocates black,
         // while an earlier mutator without the write barrier could still hang things under that black object, which is not traced again after the snapshot ⇒ missed marks
         self.marking.store(epoch, Ordering::Release);
@@ -543,9 +554,12 @@ impl<'heap> Heap<'heap> {
         // SAFETY: as above
         Marking::seed(&self.grey, &unsafe { self.handles.settle() }, epoch);
         self.gate.fetch_and(!REQUEST, Ordering::AcqRel);
+        self.door.ring();
         // The snapshot is all there is to mark: what is allocated from now on is black
+        let broken = Broken(&self.broken);
         let team = self.pool.team(self.extent());
         Marking::new(team.len(), epoch, &self.grey).counting(Some(parity)).logging(&self.rc_log).run(&team);
+        core::mem::forget(broken);
         true
     }
 
@@ -568,6 +582,18 @@ impl<'heap> Heap<'heap> {
                 self.decs.push(prev.expose_provenance());
             }
         }
+    }
+
+    /// To be asked before anything that relies on what is marked.
+    fn check_whole(&self) {
+        assert!(!self.broken.load(Ordering::Acquire), "a `Trace` panicked while this heap was marked: all that can be done with it is to drop it");
+    }
+
+    /// Does `work`, then `after` whether `work` panicked or not.
+    fn and_then<R>(&mut self, work: impl FnOnce(&mut Self) -> R, after: impl FnOnce(&mut Self)) -> R {
+        let done = catch_unwind(AssertUnwindSafe(|| work(self)));
+        after(self);
+        done.unwrap_or_else(|e| resume_unwind(e))
     }
 
     /// The next round's epoch.
@@ -624,7 +650,7 @@ impl<'heap> Heap<'heap> {
                 Steal::Retry => continue,
                 Steal::Empty => {}
             }
-            match self.sweeper.sweep_next_block(self.units.footprint()) {
+            match self.sweeper.sweep_next_block(self.units.footprint(), &self.panics) {
                 Some(Outcome::Usable(b)) => {
                     b.reused();
                     self.blocks.push(b);
@@ -831,17 +857,23 @@ impl<'heap> Heap<'heap> {
 
     /// Concurrent sweeping: on the collector pool, first finish the reference count decrements (cascading releases), then sweep the previous round's remaining blocks and large objects
     /// (mutators may run meanwhile and also sweep along); on return all of the previous round's dead objects are finalized.
+    ///
+    /// # Panics
+    ///
+    /// With what an object's destructor panicked with, here or in a mutator that swept along: once everything is swept, and the first one only.
     pub fn sweep_concurrently(&self) {
         let swept = !self.decs.is_empty() || !self.sweeper.is_done();
+        let parallel_drop = self.parallel_drop.load(Ordering::Relaxed);
         if !self.decs.is_empty() {
-            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(&self.pool, self.extent());
+            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), &self.panics, self.epoch, self.rc_parity.load(Ordering::Acquire), parallel_drop).run(&self.pool, self.extent());
         }
-        self.sweeper.finish(&self.pool, self, self.parallel_drop.load(Ordering::Relaxed));
+        self.sweeper.finish(&self.pool, self, parallel_drop);
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
         if swept {
             self.external_live.store(self.units.footprint().outside(), Ordering::Relaxed);
         }
         self.observe_su();
+        self.panics.raise();
     }
 
     /// The large object at `p` is written: hand it to sweeping and count it. Not before: sweeping frees a large object with the size its header holds,
@@ -884,13 +916,9 @@ impl<'heap> Heap<'heap> {
             let every = if *self.rc_valid.get_mut() { YOUNG_PER_FULL_RC } else { YOUNG_PER_FULL };
             // Fragmented: blocks take FRAG_RATIO times more than "live + what this round may allocate" ⇒ a full collection (with evacuation) without waiting for its turn
             let fragmented = self.blocks.len() * BLOCK * FRAG_DEN > live * (1 + GROWTH) * FRAG_NUM;
+            let young = self.young_since_full < every && !fragmented;
             self.automatic = true;
-            if self.young_since_full < every && !fragmented {
-                self.collect_young();
-            } else {
-                self.collect();
-            }
-            self.automatic = false;
+            self.and_then(if young { Self::collect_young } else { Self::collect }, |heap| heap.automatic = false);
         }
         due
     }
@@ -912,8 +940,7 @@ impl<'heap> Heap<'heap> {
             self.finish_marking();
             return;
         }
-        self.sweep_concurrently();
-        self.recompute_dirty();
+        self.begin_young();
         let epoch = self.epoch;
         let mode = self.young_mode();
         // With a cross-heap attached: every shareable young object must move over (including ones pointed to directly by old objects, with remembered slots rewritten)
@@ -1030,6 +1057,13 @@ impl<'heap> Heap<'heap> {
         self.young_since_full += 1;
     }
 
+    fn begin_young(&mut self) {
+        self.check_whole();
+        self.sweep_concurrently();
+        self.recompute_dirty();
+        *self.broken.get_mut() = true;
+    }
+
     /// Whether a young collection treats ephemeron keys as weak: yes, except while promoting into a cross-heap (kept strongly there, like keys in other heaps).
     #[cfg_attr(not(crossheap), expect(clippy::unused_self, reason = "no cross-heap without crossheap"))]
     fn young_ephemerons(&self) -> bool {
@@ -1103,8 +1137,7 @@ impl<'heap> Heap<'heap> {
     /// Suited to idle times or when the process is under memory pressure.
     pub fn shrink(&mut self) {
         *self.shrinking.get_mut() = true;
-        self.collect();
-        *self.shrinking.get_mut() = false;
+        self.and_then(Self::collect, |heap| *heap.shrinking.get_mut() = false);
     }
 
     /// Collect, then list what is alive: every object, what it holds and what the roots are, to see where memory went and why it stays. Nothing else runs in the heap
@@ -1127,6 +1160,7 @@ impl<'heap> Heap<'heap> {
     /// then hand every block to the sweeper and return — sweeping then proceeds concurrently with mutators (mutators sweep along when they need blocks,
     /// or some thread calls [`Heap::sweep_concurrently`]). The pause is only the end of marking.
     pub fn finish_marking(&mut self) {
+        self.check_whole();
         self.sweep_concurrently();
         // Reference counts are recounted along the way (old counts void; every edge scanned +1 and slots switch to counting the current value): stop-the-world flips the parity here;
         // concurrent marking flipped it at the handshake and its scan already counted part; below, black objects' edges are added and slots rewritten during marking are settled
@@ -1199,6 +1233,7 @@ impl<'heap> Heap<'heap> {
     /// Bookkeeping at the start of a full collection (exclusive): full marking re-marks lines and finds every live object, so dirty blocks and the remembered set are no longer needed;
     /// a stop-the-world one flips the count parity here (slots logged before marking: if their object is alive it is scanned and switched to the current value; if dead, nothing to do).
     fn begin_full(&mut self, concurrent: bool) {
+        *self.broken.get_mut() = true;
         drop(Self::drain(&self.dirty));
         let remembered = self.take_remembered();
         // Remembered slots of cross-heap objects still pointing at private objects: the full marking does not scan cross-heap objects, so they must be pinned
@@ -1263,6 +1298,7 @@ impl<'heap> Heap<'heap> {
 
     /// Count a finished collection.
     fn finished(&mut self, kind: CollectionKind) {
+        *self.broken.get_mut() = false;
         self.collections += 1;
         self.last = Some(kind);
     }
@@ -1275,6 +1311,9 @@ impl<'heap> Heap<'heap> {
     pub fn collect_group(heaps: &mut [&mut dyn GroupMember]) {
         let mut heaps: Vec<&mut Heap<'static>> = heaps.iter_mut().map(|h| h.member()).collect();
         let heaps = &mut heaps[..];
+        for h in heaps.iter() {
+            h.check_whole();
+        }
         for h in heaps.iter_mut() {
             if *h.marking.get_mut() != 0 {
                 h.finish_marking();
@@ -1401,6 +1440,10 @@ impl Sink for Heap<'_> {
     fn footprint(&self) -> &Footprint {
         self.units.footprint()
     }
+
+    fn panics(&self) -> &Panics {
+        &self.panics
+    }
 }
 
 impl Drop for Heap<'_> {
@@ -1412,7 +1455,8 @@ impl Drop for Heap<'_> {
         self.pages.set_warm_cap(usize::MAX);
         // Finish the previous round, then sweep once without marking using an epoch newer than any (even objects under concurrent marking count as dead): everything is finalized and every empty block goes back, none kept as spare
         self.sweeper.finish(&pool, self, parallel_drop);
-        let epoch = self.epoch.max(*self.marking.get_mut()).wrapping_add(1);
+        // The next epoch is not enough: a collection that a `Trace` ended with a panic has marked with it
+        let epoch = self.epoch.max(*self.marking.get_mut()).wrapping_add(2);
         let blocks = self.blocks.take();
         let large = self.large.take();
         while !matches!(self.available.steal(), Steal::Empty) {}
@@ -1424,6 +1468,10 @@ impl Drop for Heap<'_> {
         if !spare.is_null() {
             // SAFETY: from Box::into_raw
             drop(unsafe { Box::from_raw(spare) });
+        }
+        // A second panic would end the process
+        if !std::thread::panicking() {
+            self.panics.raise();
         }
     }
 }
@@ -1585,13 +1633,21 @@ const REQUEST: u64 = 1 << 63;
 /// Inside scope: increment the entry count on the way in (waiting first if a marking request is pending) and decrement on the way out (also on panic).
 struct Inside<'h, 'heap>(&'h Heap<'heap>);
 
+/// Dropped only when concurrent marking panics (see [`Heap::check_whole`]).
+struct Broken<'h>(&'h AtomicBool);
+
+impl Drop for Broken<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl<'h, 'heap> Inside<'h, 'heap> {
     fn enter(heap: &'h Heap<'heap>) -> Self {
-        let backoff = Backoff::new();
         let mut word = heap.gate.load(Ordering::Acquire);
         loop {
             if word & REQUEST != 0 {
-                backoff.snooze();
+                heap.door.wait(|| heap.gate.load(Ordering::Acquire) & REQUEST == 0);
                 word = heap.gate.load(Ordering::Acquire);
                 continue;
             }
@@ -1605,7 +1661,10 @@ impl<'h, 'heap> Inside<'h, 'heap> {
 
 impl Drop for Inside<'_, '_> {
     fn drop(&mut self) {
-        self.0.gate.fetch_sub(1, Ordering::AcqRel);
+        // The last one out, and someone waits for that
+        if self.0.gate.fetch_sub(1, Ordering::AcqRel) == REQUEST | 1 {
+            self.0.door.ring();
+        }
     }
 }
 
@@ -1808,10 +1867,12 @@ impl<'heap> Scope<'heap, '_> {
         let (heap, tlab) = unsafe { (self.heap.as_mut(), self.tlab.as_mut()) };
         tlab.flush_starts();
         heap.units.footprint().small_made(tlab.cut());
-        let r = f(heap);
-        tlab.adopt((heap.id(), heap.collections));
-        self.marking.set(NonZeroU32::new(*heap.marking.get_mut()));
-        r
+        // Also when a destructor panicked: the blocks of the buffer are swept by then
+        let marking = &self.marking;
+        heap.and_then(f, |heap| {
+            tlab.adopt((heap.id(), heap.collections));
+            marking.set(NonZeroU32::new(*heap.marking.get_mut()));
+        })
     }
 
     /// Allocate an object.
@@ -2884,7 +2945,7 @@ impl Inner {
                 match Kind::from(self.state(i).kind.load(Ordering::Acquire)) {
                     Kind::Small => {
                         // SAFETY: marking is done and there are no mutators; the block holds public heap objects
-                        let (state, bytes, _) = unsafe { self.block(i).sweep::<PHeader>(epoch, None) };
+                        let (state, bytes, _) = unsafe { self.block(i).sweep::<PHeader>(epoch, &Panics::default(), None) };
                         live += bytes;
                         if matches!(state, State::Empty) {
                             empty.push(i);
@@ -3524,3 +3585,7 @@ impl CrossHeapScopeInternal for CrossHeapScope<'_, '_> {
         self.heap.is_type::<T>(data)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/heap.rs"]
+mod tests;

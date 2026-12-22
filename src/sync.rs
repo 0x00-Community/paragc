@@ -7,6 +7,7 @@
 //! - When every participant is done, the last one wakes the caller; a panic in a worker is re-raised in the caller
 //!
 //! Two lock-free structures used inside the heap: the append-only segmented vector [`SegVec`] and the push-only / take-all list [`PushList`].
+use core::any::Any;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -14,13 +15,14 @@ use core::num::NonZeroUsize;
 use core::ptr::null_mut;
 #[cfg(crossheap)]
 use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 #[cfg(crossheap)]
 use core::time::Duration;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 
+use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::{Backoff, CachePadded};
 
 use crate::layout::threads_for;
@@ -210,7 +212,7 @@ impl Team<'_> {
             }
         }
         if let Err(e) = mine {
-            std::panic::resume_unwind(e);
+            resume_unwind(e);
         }
         assert!(!shared.panicked.load(Ordering::Acquire), "a collector thread panicked");
         slots.take()
@@ -252,6 +254,88 @@ impl Drop for Pool {
             w.thread().unpark();
             // A panic in a worker was already reported in run
             let _ = w.join();
+        }
+    }
+}
+
+/// Where threads wait for what others bring about. They look again a few times first and then sleep; whoever may have made it true rings.
+#[derive(Default)]
+pub struct Bell(Injector<Thread>);
+
+impl Bell {
+    /// Returns once `ready`. Whoever makes it true has to [`Bell::ring`] after that.
+    pub fn wait(&self, ready: impl Fn() -> bool) {
+        let backoff = Backoff::new();
+        while !ready() {
+            if !backoff.is_completed() {
+                backoff.snooze();
+                continue;
+            }
+            self.0.push(thread::current());
+            // Either this thread sees what the other changed before it rang, or that one sees this thread on the list
+            fence(Ordering::SeqCst);
+            if ready() {
+                return;
+            }
+            thread::park();
+        }
+    }
+
+    /// Wake everybody who waits; they look again. Only those on the list now: whoever is not ready goes back on it, and one who comes later sees the change without being woken.
+    pub fn ring(&self) {
+        fence(Ordering::SeqCst);
+        for _ in 0..self.0.len() {
+            loop {
+                match self.0.steal() {
+                    Steal::Success(waiting) => waiting.unpark(),
+                    Steal::Retry => continue,
+                    Steal::Empty => return,
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// What a destructor panicked with while objects were finalized: the first is kept until the work around it is done, so nothing is left half swept and nobody waits for it in vain.
+#[derive(Default)]
+pub struct Panics(AtomicPtr<Payload>);
+
+type Payload = Box<dyn Any + Send>;
+
+impl Panics {
+    /// Does `work`; when a destructor in it panics, that is noted and `work` called again to go on after the object it was at. So `work` has to have an object behind it before finalizing it.
+    /// It goes around a loop rather than in it, so that objects are not caught one by one.
+    pub fn through<R>(&self, mut work: impl FnMut() -> R) -> R {
+        loop {
+            match catch_unwind(AssertUnwindSafe(&mut work)) {
+                Ok(done) => return done,
+                Err(payload) => self.keep(payload),
+            }
+        }
+    }
+
+    fn keep(&self, payload: Payload) {
+        let payload = Box::into_raw(Box::new(payload));
+        // One that is not kept is leaked: dropping it could panic as well
+        let _ = self.0.compare_exchange(null_mut(), payload, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// The panic goes on here, if there was one.
+    pub fn raise(&self) {
+        let payload = self.0.swap(null_mut(), Ordering::AcqRel);
+        if !payload.is_null() {
+            // SAFETY: from Box::into_raw in `keep`; the swap gave it to this thread alone
+            resume_unwind(*unsafe { Box::from_raw(payload) });
+        }
+    }
+}
+
+impl Drop for Panics {
+    fn drop(&mut self) {
+        if !self.0.get_mut().is_null() {
+            // SAFETY: as in `raise`
+            drop(unsafe { Box::from_raw(*self.0.get_mut()) });
         }
     }
 }
@@ -579,3 +663,7 @@ impl Retry {
         self.round += 1;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/bell.rs"]
+mod bell;

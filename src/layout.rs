@@ -40,6 +40,7 @@ use crate::Trace;
 use crate::mark::{Tracer, TracerInternal};
 #[cfg(crossheap)]
 use crate::shm::WINDOW;
+use crate::sync::Panics;
 
 /// Block size: blocks are aligned to their own size, so masking the low bits of an object address gives its block's start
 pub const BLOCK: usize = 32 * 1024;
@@ -694,44 +695,53 @@ impl Block {
     /// left the heap with the dead (and with objects promoted into a cross-heap).
     /// With `deferred`, dead objects are not finalized on the spot but their header addresses are put there (the caller must finalize them before handing the block out).
     /// SAFETY (caller): marking is done and no mutator uses this block; the block's object headers are of the kind `K` knows.
-    pub unsafe fn sweep<K: Finalize>(self, epoch: u32, mut deferred: Option<&mut Vec<usize>>) -> (State, usize, usize) {
+    pub unsafe fn sweep<K: Finalize>(self, epoch: u32, panics: &Panics, mut deferred: Option<&mut Vec<usize>>) -> (State, usize, usize) {
         let mut live = 0;
         let mut gone = 0;
         self.prefetch_headers();
-        for (w, word) in self.meta().starts.iter().enumerate() {
-            let mut bits = word.load(Ordering::Relaxed);
-            let mut dead = 0u64;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let header = self.base().wrapping_add((w * BITS + bit) * GRANULE).cast::<Core>().cast_const();
-                // SAFETY: every place marked in the start bitmap is an initialized object
-                let h = unsafe { &*header };
-                if h.is_forwarded() {
-                    // The live one is the moved copy; the old one only has its start bit cleared
-                    dead |= 1 << bit;
-                    // Promoted into a cross-heap: it left this heap
-                    #[cfg(crossheap)]
-                    // SAFETY: only private objects, whose header is a `Header`, are ever forwarded
-                    if crate::shm::Region::holds_fixed(unsafe { &*header.cast::<Header>() }.forwardee().addr()) {
+        let starts = &self.meta().starts;
+        // The word looked at, and of it the starts still to look at and those of dead objects
+        let (mut w, mut bits, mut dead) = (0, starts[0].load(Ordering::Relaxed), 0u64);
+        panics.through(|| {
+            loop {
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let header = self.base().wrapping_add((w * BITS + bit) * GRANULE).cast::<Core>().cast_const();
+                    // SAFETY: every place marked in the start bitmap is an initialized object
+                    let h = unsafe { &*header };
+                    if h.is_forwarded() {
+                        // The live one is the moved copy; the old one only has its start bit cleared
+                        dead |= 1 << bit;
+                        // Promoted into a cross-heap: it left this heap
+                        #[cfg(crossheap)]
+                        // SAFETY: only private objects, whose header is a `Header`, are ever forwarded
+                        if crate::shm::Region::holds_fixed(unsafe { &*header.cast::<Header>() }.forwardee().addr()) {
+                            gone += h.bytes();
+                        }
+                    } else if h.is_marked(epoch) {
+                        live += h.bytes();
+                    } else {
                         gone += h.bytes();
+                        dead |= 1 << bit;
+                        match deferred.as_deref_mut() {
+                            Some(list) => list.push(header.expose_provenance()),
+                            // SAFETY: not marked ⇒ unreachable from the roots, nobody uses it again
+                            None => unsafe { K::finalize(header) },
+                        }
                     }
-                } else if h.is_marked(epoch) {
-                    live += h.bytes();
-                } else {
-                    gone += h.bytes();
-                    match deferred.as_deref_mut() {
-                        Some(list) => list.push(header.expose_provenance()),
-                        // SAFETY: not marked ⇒ unreachable from the roots, nobody uses it again
-                        None => unsafe { K::finalize(header) },
-                    }
-                    dead |= 1 << bit;
                 }
+                if dead != 0 {
+                    starts[w].fetch_and(!dead, Ordering::Relaxed);
+                    dead = 0;
+                }
+                w += 1;
+                if w == starts.len() {
+                    return;
+                }
+                bits = starts[w].load(Ordering::Relaxed);
             }
-            if dead != 0 {
-                word.fetch_and(!dead, Ordering::Relaxed);
-            }
-        }
+        });
         let lines = &self.meta().lines[Self::FIRST_LINE..];
         let used = lines.iter().filter(|l| l.load(Ordering::Relaxed) == epoch).count();
         let state = match used {
