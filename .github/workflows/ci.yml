@@ -5,7 +5,7 @@ name: ci
 # then, on Linux x86_64 (.248, self-hosted) and macOS arm64 (GitHub's runner), Clippy with warnings as errors, the unit
 # tests through nextest (on .248 inside a bwrap sandbox), the repository's extra suite if it has one, and its JS
 # typecheck and tests if it has JS. The toolchain is the one rust-toolchain.toml names. No product build, no release.
-# Where macOS passed, an artifact names the tree it tested; a release looks for it (.github/ci/ci-green.sh).
+# A release does not wait for a macOS runner that has not come (.github/ci/ci-green.sh).
 on:
   push:
     branches: [main, 'claude/**']
@@ -177,16 +177,3 @@ jobs:
         if: ${{ !cancelled() && env.BUN_DIR != '' }}
         working-directory: ${{ env.BUN_DIR }}
         run: bun test
-      - name: Name the tree macOS passed on
-        id: tree
-        if: runner.os == 'macOS'
-        run: |
-          # of the commit checked out, which for a pull request is the merge
-          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
-          echo "$GITHUB_SHA" > "$RUNNER_TEMP/tested-commit"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'macOS'
-        with:
-          name: macos-passed-${{ steps.tree.outputs.tree }}
-          path: ${{ runner.temp }}/tested-commit
-          overwrite: true

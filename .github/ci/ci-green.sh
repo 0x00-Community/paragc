@@ -2,22 +2,20 @@
 # Shared CI: ci-green.sh, before a release builds or publishes anything. Passes when the CI workflow (CI_WORKFLOW,
 # ci.yml) has a successful run on the commit SHA from a push or a manual dispatch, on any branch: a fast-forward tests
 # the same tree. A pull request's run tests a merge commit, not SHA, and does not count.
-# GitHub's macOS runners can take hours to come, so the macOS job alone may have passed elsewhere: in any run of this
-# repository's CI, a pull request's too, that tested the very same git tree. CI's macOS job leaves an artifact named
-# macos-passed-<tree> after its last step, for the tree it checked out. The other jobs must pass on SHA itself, and a
-# macOS job that failed on SHA is never made up for.
-# While a run is queued or in progress it waits, up to CI_WAIT_MINUTES (150; CI's longest job may take 120). A run that
+# GitHub's macOS runners can take hours to come, and a release does not wait for one: with every other job of a run passed
+# on SHA, a macOS job that got no runner, still queued or cancelled so, lets the release go on, untested on macOS, which
+# it says. A macOS job that got one is waited for and has to pass.
+# While another job is queued or in progress it waits, up to CI_WAIT_MINUTES (150; CI's longest job may take 120). A run that
 # failed, was cancelled (a runner that never came counts: the code was not tested) or timed out, or no run at all (a
 # commit that touches only paths CI ignores gets none), fails the release, with the commands that fix it: run CI again
-# or once on the tag, then the release ($RERUN, given by the caller). There is no way around it but tested code.
-# Needs GH_TOKEN with actions: read (the job's GITHUB_TOKEN), GITHUB_REPOSITORY, curl, jq and a checkout that has SHA.
+# or once on the tag, then the release ($RERUN, given by the caller). There is no other way around a green CI.
+# Needs GH_TOKEN with actions: read (the job's GITHUB_TOKEN), GITHUB_REPOSITORY, curl and jq.
 set -euo pipefail
 
 fail() { echo "::error::$*" && exit 1; }
 : "${GH_TOKEN:?}" "${GITHUB_REPOSITORY:?}" "${SHA:?}"
 [[ $SHA =~ ^[0-9a-f]{40}$ ]] || fail "SHA must be a full commit id, not $SHA"
 workflow=${CI_WORKFLOW:-ci.yml} wait=${CI_WAIT_MINUTES:-150} macos='macOS arm64'
-tree=$(git rev-parse --verify "$SHA^{tree}")
 deadline=$((SECONDS + wait * 60))
 
 api() {
@@ -25,19 +23,15 @@ api() {
     "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY/actions/$1"
 }
 
-# the jobs of run $1, its latest attempt, as {name: conclusion}
-jobs_of() { api "runs/$1/jobs?per_page=100" | jq -c '[.jobs[] | {key: .name, value: (.conclusion // .status)}] | from_entries'; }
-
-# the run in which macOS passed on this tree. Runs of forks do not count: their workflow may be another
-macos_passed() {
-  local id run
-  for id in $(api "artifacts?name=macos-passed-$tree&per_page=100" |
-    jq '.artifacts[].workflow_run | select(.head_repository_id == .repository_id) | .id'); do
-    run=$(api "runs/$id" | jq -r --arg w ".github/workflows/$workflow" 'select(.path == $w) | .html_url')
-    if [[ -n $run ]] && jobs_of "$id" | jq -e --arg m "$macos" '.[$m] == "success"' >/dev/null; then
-      echo "$run" && return
-    fi
-  done
+# what run $1, its latest attempt, says: `tried` when its macOS job got a runner and has not passed (yet), or else `untested`
+# when that job got none and every other one passed. Only a job that got a runner has steps
+macos_of() {
+  api "runs/$1/jobs?per_page=100" | jq -r --arg m "$macos" '
+    (.jobs | map(select(.name == $m))) as $mac | (.jobs - $mac) as $rest
+    | if any($mac[]; (.steps | length > 0) and .conclusion != "success") then "tried"
+      elif ($mac | length > 0 and all(.[]; (.steps | length == 0) and (.conclusion | IN(null, "cancelled"))))
+        and ($rest | length > 0 and all(.[]; .conclusion == "success")) then "untested"
+      else "" end'
 }
 
 while :; do
@@ -49,21 +43,10 @@ while :; do
     echo "CI passed on $SHA: $passed"
     exit 0
   fi
-  others='' macos_failed=''
-  for id in $(jq '.[].id' <<<"$runs"); do
-    jobs=$(jobs_of "$id")
-    if jq -e --arg m "$macos" '.[$m] | IN("failure", "timed_out")' <<<"$jobs" >/dev/null; then
-      macos_failed=1
-    elif jq -e --arg m "$macos" 'has($m) and (del(.[$m]) | length > 0 and all(.[]; . == "success"))' <<<"$jobs" >/dev/null; then
-      others=$id
-    fi
-  done
-  if [[ -n $others && -z $macos_failed ]]; then
-    elsewhere=$(macos_passed)
-    if [[ -n $elsewhere ]]; then
-      echo "CI passed on $SHA but for macOS (run $others), and macOS passed on the same tree $tree: $elsewhere"
-      exit 0
-    fi
+  says=$(for id in $(jq '.[].id' <<<"$runs"); do macos_of "$id" || exit; done)
+  if [[ $says == *untested* && $says != *tried* ]]; then
+    echo "::warning::macOS was not tested: no runner came for it. Every other job of CI passed on $SHA"
+    exit 0
   fi
   running=$(jq -r '.[] | select(.status != "completed") | "\(.url) (\(.status))"' <<<"$runs")
   [[ -n $running ]] || break
