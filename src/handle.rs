@@ -238,8 +238,11 @@ impl RawSlot {
 
     /// Written: which lists the caller has to put the slot on, as [`LOGGED`] and [`REMEMBERED`], each once per round however often it is written. Counted slots are logged;
     /// a slot of an old object is remembered when a young object was written into it (`young`, asked only when that matters). A young object's slots go on neither: the young collection reaches them from the object.
+    ///
+    /// `marking`: concurrent marking may change the word at the same time. Otherwise only other writers can, and a plain store does (an atomic exchange would cost more than all the rest of a write):
+    /// both see the slot unlisted and both list it, or the flag of one is lost and the slot is listed again; taking a slot twice from either list changes nothing.
     #[inline]
-    pub fn note(&self, young: impl Fn() -> bool) -> usize {
+    pub fn note(&self, marking: bool, young: impl Fn() -> bool) -> usize {
         let mut c = self.counted.load(Ordering::Relaxed);
         loop {
             if c == UNCOUNTED {
@@ -251,6 +254,10 @@ impl RawSlot {
             if new == 0 {
                 return 0;
             }
+            if !marking {
+                self.counted.store(c | new, Ordering::Relaxed);
+                return new;
+            }
             match self.counted.compare_exchange_weak(c, c | new, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return new,
                 Err(now) => c = now,
@@ -260,7 +267,7 @@ impl RawSlot {
 
     /// Taken off the remembered set; only during a pause (no mutators).
     pub fn forget(&self) {
-        self.counted.fetch_and(!REMEMBERED, Ordering::Relaxed);
+        self.counted.store(self.counted.load(Ordering::Relaxed) & !REMEMBERED, Ordering::Relaxed);
     }
 
     /// A collection traced the object holding it (while uncounted): from now on it is an old object and the write barrier must record it.

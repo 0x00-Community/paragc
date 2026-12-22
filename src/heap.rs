@@ -1995,7 +1995,7 @@ impl<'heap> ScopeInternal<'heap> for Scope<'heap, '_> {
         }
         // Reference count logging: both normally and during concurrent marking (slots rewritten during marking are settled at the end)
         // SAFETY: new is the live object just written into the slot
-        let lists = slot.note(|| marking.is_none() && new.is_some_and(|new| !unsafe { &*new }.is_marked(self.heap().epoch)));
+        let lists = slot.note(marking.is_some(), || marking.is_none() && new.is_some_and(|new| !unsafe { &*new }.is_marked(self.heap().epoch)));
         if lists & REMEMBERED != 0 {
             self.heap().remembered.push(addr);
         }

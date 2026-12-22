@@ -639,7 +639,7 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             // it would not log ⇒ nobody would ever count the new value. If the value changed, log it on its behalf and settle "new +1, counted −1" at the end (logging twice is harmless)
             if let Some(log) = self.log
                 && raw.current() != cur
-                && raw.note(|| false) != 0
+                && raw.note(true, || false) != 0
             {
                 log.push((&raw const *raw).expose_provenance());
             }
