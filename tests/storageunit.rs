@@ -1,8 +1,9 @@
 //! Storage units: the two measures, and hooks on rising, falling and fast growing usage.
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Duration;
 
 use paragc::{BYTES_PER_SU, Heap, Scope, ScopeGlobal, SuEdge, SuEvent, SuMeasure, SuTrigger, SuUsage, Trace, Tracer, brand};
@@ -40,16 +41,28 @@ fn level(su: usize) -> NonZeroUsize {
     NonZeroUsize::new(su).unwrap()
 }
 
-/// Sets a hook that records every event it is told.
-fn watched(heap: &mut Heap<'_>, watch: u32, measure: SuMeasure, edge: SuEdge, su: usize) -> Arc<Mutex<Vec<SuEvent>>> {
-    let told = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&told);
-    heap.watch_su(watch, SuTrigger { measure, edge }, &[level(su)], move |e| seen.lock().unwrap().push(*e));
-    told
+/// What a hook was told, all of it so far.
+struct Told {
+    told: Receiver<SuEvent>,
+    events: Vec<SuEvent>,
 }
 
-fn totals(told: &Mutex<Vec<SuEvent>>) -> Vec<usize> {
-    told.lock().unwrap().iter().map(|e| e.usage.total).collect()
+impl Told {
+    fn events(&mut self) -> &[SuEvent] {
+        self.events.extend(self.told.try_iter());
+        &self.events
+    }
+}
+
+/// Sets a hook that records every event it is told.
+fn watched(heap: &mut Heap<'_>, watch: u32, measure: SuMeasure, edge: SuEdge, su: usize) -> Told {
+    let (tell, told) = channel();
+    heap.watch_su(watch, SuTrigger { measure, edge }, &[level(su)], move |e| tell.send(*e).unwrap());
+    Told { told, events: Vec::new() }
+}
+
+fn totals(told: &mut Told) -> Vec<usize> {
+    told.events().iter().map(|e| e.usage.total).collect()
 }
 
 #[test]
@@ -126,18 +139,18 @@ fn shared_scopes_count_what_every_thread_made() {
 #[test]
 fn rising_is_told_once_per_crossing() {
     Heap::new(THREADS, |mut heap| {
-        let told = watched(&mut heap, 7, SuMeasure::Total, SuEdge::Rising, 3);
+        let mut told = watched(&mut heap, 7, SuMeasure::Total, SuEdge::Rising, 3);
         let base = heap.charge_external(2 * SU);
-        assert!(totals(&told).is_empty(), "two units are below three");
+        assert!(totals(&mut told).is_empty(), "two units are below three");
         let third = heap.charge_external(1);
         let more = heap.charge_external(SU);
-        assert_eq!(totals(&told), [3], "at the level, and not again above it");
-        assert_eq!(told.lock().unwrap()[0].watch, 7);
+        assert_eq!(totals(&mut told), [3], "at the level, and not again above it");
+        assert_eq!(told.events()[0].watch, 7);
         drop((third, more));
         heap.sweep_concurrently();
-        assert_eq!(totals(&told), [3], "falling is not rising");
+        assert_eq!(totals(&mut told), [3], "falling is not rising");
         let _again = heap.charge_external(5 * SU);
-        assert_eq!(totals(&told), [3, 7], "it stays armed");
+        assert_eq!(totals(&mut told), [3, 7], "it stays armed");
         drop(base);
     });
 }
@@ -145,35 +158,35 @@ fn rising_is_told_once_per_crossing() {
 #[test]
 fn falling_is_told_once_per_crossing() {
     Heap::new(THREADS, |mut heap| {
-        let told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Falling, 3);
+        let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Falling, 3);
         let two = heap.charge_external(2 * SU);
         heap.sweep_concurrently();
-        assert!(totals(&told).is_empty(), "it was never at the level");
+        assert!(totals(&mut told).is_empty(), "it was never at the level");
         let more = heap.charge_external(2 * SU);
-        assert!(totals(&told).is_empty(), "rising is not falling");
+        assert!(totals(&mut told).is_empty(), "rising is not falling");
         drop(more);
         heap.sweep_concurrently();
         heap.sweep_concurrently();
-        assert_eq!(totals(&told), [2]);
+        assert_eq!(totals(&mut told), [2]);
         drop(two);
         heap.sweep_concurrently();
-        assert_eq!(totals(&told), [2], "already below");
+        assert_eq!(totals(&mut told), [2], "already below");
     });
 }
 
 #[test]
 fn a_collection_makes_usage_fall() {
     Heap::new(THREADS, |mut heap| {
-        let total = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Falling, 20);
-        let effective = watched(&mut heap, 1, SuMeasure::Effective, SuEdge::Falling, 20);
-        let rising = watched(&mut heap, 2, SuMeasure::Effective, SuEdge::Rising, 20);
+        let mut total = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Falling, 20);
+        let mut effective = watched(&mut heap, 1, SuMeasure::Effective, SuEdge::Falling, 20);
+        let mut rising = watched(&mut heap, 2, SuMeasure::Effective, SuEdge::Rising, 20);
         heap.scope(|s| drop(fill(s, 40_000, |_| false)));
-        assert_eq!(rising.lock().unwrap().len(), 1, "blocks taken inside a scope are seen");
-        assert!(total.lock().unwrap().is_empty() && effective.lock().unwrap().is_empty());
+        assert_eq!(rising.events().len(), 1, "blocks taken inside a scope are seen");
+        assert!(total.events().is_empty() && effective.events().is_empty());
         heap.collect();
-        assert_eq!(effective.lock().unwrap().len(), 1, "the garbage is gone");
+        assert_eq!(effective.events().len(), 1, "the garbage is gone");
         heap.shrink();
-        assert_eq!(total.lock().unwrap().len(), 1, "and its blocks");
+        assert_eq!(total.events().len(), 1, "and its blocks");
     });
 }
 
@@ -181,15 +194,15 @@ fn a_collection_makes_usage_fall() {
 fn growth_is_told_when_it_is_fast() {
     Heap::new(THREADS, |mut heap| {
         let _idle = heap.charge_external(10 * SU);
-        let told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Growth { within: LONG }, 4);
+        let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Growth { within: LONG }, 4);
         let _a = heap.charge_external(3 * SU);
-        assert!(totals(&told).is_empty(), "what was there before is no growth, and three are not four");
+        assert!(totals(&mut told).is_empty(), "what was there before is no growth, and three are not four");
         let _b = heap.charge_external(SU);
-        assert_eq!(totals(&told), [14]);
+        assert_eq!(totals(&mut told), [14]);
         let _c = heap.charge_external(3 * SU);
-        assert_eq!(totals(&told), [14], "measured from the last call");
+        assert_eq!(totals(&mut told), [14], "measured from the last call");
         let _d = heap.charge_external(9 * SU);
-        assert_eq!(totals(&told), [14, 26], "one call however much it grew");
+        assert_eq!(totals(&mut told), [14, 26], "one call however much it grew");
     });
 }
 
@@ -197,35 +210,35 @@ fn growth_is_told_when_it_is_fast() {
 fn slow_growth_and_one_big_step_after_a_pause() {
     const WITHIN: Duration = Duration::from_millis(16);
     Heap::new(THREADS, |mut heap| {
-        let told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Growth { within: WITHIN }, 4);
+        let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Growth { within: WITHIN }, 4);
         let mut held = Vec::new();
         for _ in 0..5 {
             held.push(heap.charge_external(2 * SU));
             std::thread::sleep(WITHIN * 2);
         }
-        assert!(totals(&told).is_empty(), "ten units, but never four in the time");
+        assert!(totals(&mut told).is_empty(), "ten units, but never four in the time");
         held.push(heap.charge_external(4 * SU));
-        assert_eq!(totals(&told), [14], "measured from what it was before the pause");
+        assert_eq!(totals(&mut told), [14], "measured from what it was before the pause");
     });
 }
 
 #[test]
 fn levels_move_and_hooks_are_replaced_and_turned_off() {
     Heap::new(THREADS, |mut heap| {
-        let first = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
-        let other = watched(&mut heap, 2, SuMeasure::Total, SuEdge::Rising, 2);
-        let second = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
-        assert_eq!(Arc::strong_count(&first), 1, "the hook replaced is dropped");
+        let mut first = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
+        let mut other = watched(&mut heap, 2, SuMeasure::Total, SuEdge::Rising, 2);
+        let mut second = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
+        assert_eq!(first.told.try_recv(), Err(TryRecvError::Disconnected), "the hook replaced is dropped");
         let _a = heap.charge_external(2 * SU);
-        assert_eq!((totals(&first), totals(&second), totals(&other)), (vec![], vec![2], vec![2]));
+        assert_eq!((totals(&mut first), totals(&mut second), totals(&mut other)), (vec![], vec![2], vec![2]));
         heap.scope(|s| {
             assert!(s.set_su_level(1, 0, Some(level(4))));
             assert!(s.set_su_level(2, 0, None));
             assert!(!s.set_su_level(3, 0, None), "there is no third");
             let _b = s.charge_external(SU);
-            assert_eq!(totals(&second), [2], "three are below the new level");
+            assert_eq!(totals(&mut second), [2], "three are below the new level");
             let _c = s.charge_external(SU);
-            assert_eq!((totals(&second), totals(&other)), (vec![2, 4], vec![2]));
+            assert_eq!((totals(&mut second), totals(&mut other)), (vec![2, 4], vec![2]));
         });
     });
 }
@@ -276,9 +289,9 @@ fn rising_after(young: bool) {
         } else {
             heap.finish_marking();
         }
-        let told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Rising, 48);
+        let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Rising, 48);
         let new = heap.scope(|s| fill(s, count, |_| true));
-        assert_eq!(told.lock().unwrap().len(), 1, "what was kept from before the collection still counts");
+        assert_eq!(told.events().len(), 1, "what was kept from before the collection still counts");
         drop((old, new));
     });
 }
@@ -296,13 +309,13 @@ fn rising_while_sweeping_lazily() {
 #[test]
 fn a_large_object_rises_too() {
     Heap::new(THREADS, |mut heap| {
-        let told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Rising, 16);
+        let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Rising, 16);
         heap.scope(|s| {
             let _ = s.alloc_tail(Words([0; 64]), 8 * SU, |t| t.fill(MaybeUninit::new(0)));
-            assert!(told.lock().unwrap().is_empty());
+            assert_eq!(told.events(), []);
             let _ = s.alloc_tail(Words([0; 64]), 8 * SU, |t| t.fill(MaybeUninit::new(0)));
         });
-        assert_eq!(told.lock().unwrap().len(), 1);
+        assert_eq!(told.events().len(), 1);
     });
 }
 
@@ -317,16 +330,15 @@ fn total_drops_when_blocks_go_back() {
 }
 
 /// Sets a hook with `levels` that records which level was told, and at which units it was.
-fn leveled(heap: &mut Heap<'_>, edge: SuEdge, levels: &[usize]) -> Arc<Mutex<Vec<(usize, usize)>>> {
-    let told = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&told);
+fn leveled(heap: &mut Heap<'_>, edge: SuEdge, levels: &[usize]) -> Receiver<(usize, usize)> {
+    let (tell, told) = channel();
     let levels: Vec<_> = levels.iter().map(|&su| level(su)).collect();
-    heap.watch_su(0, SuTrigger { measure: SuMeasure::Total, edge }, &levels, move |e| seen.lock().unwrap().push((e.level, e.su)));
+    heap.watch_su(0, SuTrigger { measure: SuMeasure::Total, edge }, &levels, move |e| tell.send((e.level, e.su)).unwrap());
     told
 }
 
-fn take<T>(told: &Mutex<Vec<T>>) -> Vec<T> {
-    std::mem::take(&mut told.lock().unwrap())
+fn take<T>(told: &Receiver<T>) -> Vec<T> {
+    told.try_iter().collect()
 }
 
 #[test]
@@ -392,17 +404,17 @@ fn one_level_moves_and_the_others_stay() {
 #[test]
 fn a_hook_taken_away_is_dropped_and_silent() {
     Heap::new(THREADS, |mut heap| {
-        let gone = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
-        let stays = watched(&mut heap, 2, SuMeasure::Total, SuEdge::Rising, 2);
+        let mut gone = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
+        let mut stays = watched(&mut heap, 2, SuMeasure::Total, SuEdge::Rising, 2);
         assert!(heap.unwatch_su(1));
-        assert_eq!(Arc::strong_count(&gone), 1, "with what it captured");
+        assert_eq!(gone.told.try_recv(), Err(TryRecvError::Disconnected), "with what it captured");
         assert!(!heap.unwatch_su(1), "it is gone already");
         assert!(!heap.unwatch_su(9), "there never was one");
         assert!(!heap.set_su_level(1, 0, Some(level(1))), "and has no levels");
         let _a = heap.charge_external(2 * SU);
-        assert_eq!((totals(&gone), totals(&stays)), (vec![], vec![2]));
-        let back = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
+        assert_eq!((totals(&mut gone), totals(&mut stays)), (vec![], vec![2]));
+        let mut back = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
         let _b = heap.charge_external(1);
-        assert_eq!(totals(&back), [3], "the number can be used again");
+        assert_eq!(totals(&mut back), [3], "the number can be used again");
     });
 }

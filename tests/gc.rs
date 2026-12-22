@@ -682,18 +682,20 @@ impl Moves {
     /// One round: MOVERS mutators keep moving / making / discarding (STEPS steps per scope), stopping after MUTATES scopes and only once
     /// `background` has finished; the background thread starts after the mutators have run a while (so the two overlap).
     fn round<'h>(&self, heap: &Heap<'h>, board: &ScopeGlobal<'h, 'h, BoardB>, round: usize, background: impl FnOnce(&Heap<'h>) + Send) {
-        let started = std::sync::atomic::AtomicBool::new(false);
+        let (start, started) = std::sync::mpsc::channel();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
-            let (started, done) = (&started, &done);
+            let done = &done;
             for t in 0..MOVERS {
+                let start = start.clone();
                 s.spawn(move || {
                     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ u64::try_from((round << 8) | t).expect("small"));
                     let mut tlab = paragc::Tlab::default();
                     let mut i = 0;
                     while i < MUTATES || !done.load(Ordering::Acquire) {
                         if i == MUTATES / 4 {
-                            started.store(true, Ordering::Release);
+                            // The first of them is waited for
+                            let _ = start.send(());
                         }
                         i += 1;
                         heap.scope_shared_in(&mut tlab, |m| {
@@ -712,9 +714,7 @@ impl Moves {
                 });
             }
             s.spawn(move || {
-                while !started.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
+                started.recv().expect("a mover is under way");
                 background(heap);
                 done.store(true, Ordering::Release);
             });
