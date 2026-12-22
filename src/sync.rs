@@ -59,10 +59,8 @@ impl Shared {
         (word & !ACTIVE_MASK, usize::try_from(word & ACTIVE_MASK).unwrap_or(usize::MAX))
     }
 
-    /// Main loop of worker `me`.
-    fn serve(&self, me: usize) {
-        // Count from generation 0: a thread that starts late, after the first round was published, does not miss it
-        let mut seen = 0;
+    /// Main loop of worker `me`, started before the round after generation `seen` is published: however late it gets here, that is the first round it sees.
+    fn serve(&self, me: usize, mut seen: u64) {
         loop {
             let (generation, active) = self.wait(seen);
             if self.stop.load(Ordering::Acquire) {
@@ -108,11 +106,13 @@ impl Shared {
 
 pub struct Pool {
     shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+    /// Those started so far; more are only while a round is being set up ([`Busy`])
+    workers: SegVec<JoinHandle<()>>,
+    threads: usize,
 }
 
 impl Pool {
-    /// Start `threads − 1` workers.
+    /// At most `threads − 1` workers, each started for the first round that has a place for it: many heaps never need them all, and most programs run on machines with more cores than their heaps have work for.
     pub fn new(threads: NonZeroUsize) -> Self {
         let shared = Arc::new(Shared {
             task: CachePadded::new(AtomicU64::new(0)),
@@ -123,19 +123,22 @@ impl Pool {
             busy: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         });
-        let max = u64::try_from(threads.get()).unwrap_or(ACTIVE_MASK).min(ACTIVE_MASK);
-        let workers = (1..usize::try_from(max).unwrap_or(1))
-            .map(|me| {
-                let shared = shared.clone();
-                thread::Builder::new().name(format!("paragc-{me}")).spawn(move || shared.serve(me)).expect("start a collector thread")
-            })
-            .collect();
-        Self { shared, workers }
+        let most = usize::try_from(ACTIVE_MASK).unwrap_or(usize::MAX);
+        Self { shared, workers: SegVec::default(), threads: threads.get().min(most) }
     }
 
-    /// Total threads (including the caller).
+    /// The most threads a round can have (including the caller).
     pub fn threads(&self) -> usize {
-        self.workers.len() + 1
+        self.threads
+    }
+
+    /// Start workers until there are `n`. Only while no round runs.
+    fn start(&self, n: usize) {
+        let (seen, _) = self.shared.task();
+        for me in self.workers.len() + 1..=n {
+            let shared = self.shared.clone();
+            self.workers.push(thread::Builder::new().name(format!("paragc-{me}")).spawn(move || shared.serve(me, seen)).expect("start a collector thread"));
+        }
     }
 
     /// How many threads this much work (blocks + large objects) deserves: fewer when there is little.
@@ -150,6 +153,7 @@ impl Pool {
             return vec![f(0)];
         }
         let _busy = Busy::enter(&self.shared.busy);
+        self.start(n - 1);
         let slots: Vec<UnsafeCell<Option<R>>> = (0..n).map(|_| UnsafeCell::new(None)).collect();
         let slots = Slots(&slots);
         let job = |me: usize| slots.put(me, f(me));
@@ -167,7 +171,7 @@ impl Pool {
         let active = u64::try_from(n).unwrap_or(ACTIVE_MASK);
         let word = shared.task.load(Ordering::Relaxed);
         shared.task.store(((word & !ACTIVE_MASK) + GENERATION) | active, Ordering::Release);
-        for w in &self.workers[..n - 1] {
+        for w in self.workers.iter().take(n - 1) {
             w.thread().unpark();
         }
         let mine = catch_unwind(AssertUnwindSafe(|| job(0)));
@@ -230,7 +234,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.task.fetch_add(GENERATION, Ordering::AcqRel);
-        for w in self.workers.drain(..) {
+        for w in self.workers.take() {
             w.thread().unpark();
             // A panic in a worker was already reported in run
             let _ = w.join();

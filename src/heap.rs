@@ -65,7 +65,7 @@ pub struct Heap<'heap> {
     _brand: PhantomData<Tag<'heap>>,
     /// Collect with at most this many threads
     threads: NonZeroUsize,
-    /// Collector thread pool: threads start at the first collection
+    /// Collector thread pool: threads start when a collection first needs them
     pool: OnceLock<Pool>,
     /// The epoch of the last completed marking (from 1; lines with older marks are free)
     epoch: u32,

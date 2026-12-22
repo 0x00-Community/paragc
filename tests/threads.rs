@@ -108,3 +108,34 @@ fn a_large_heap_is_shared_out() {
     }
     panic!("the most threads that marked and that released: {most:?}");
 }
+
+/// The numbers of the collector threads there are now, in this test's heap: the others have fewer than `from`.
+#[cfg(target_os = "linux")]
+fn started(from: usize) -> usize {
+    let names = std::fs::read_dir("/proc/self/task").unwrap().filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok());
+    names.filter_map(|n| n.trim().strip_prefix("paragc-")?.parse::<usize>().ok()).filter(|&n| n >= from).count()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore = "reads /proc")]
+fn threads_start_when_there_is_work_for_them() {
+    const MOST: usize = 64;
+    let w = Witness::default();
+    Heap::new(NonZeroUsize::new(MOST).unwrap(), |mut heap| {
+        for _ in 0..3 {
+            heap.scope_shared(|s| _ = s.alloc(Node { witness: w.clone(), out: vec![] }));
+            heap.mark_concurrently();
+            heap.collect();
+        }
+        assert_eq!(started(THREADS.get()), 0, "a small heap starts none");
+        let root: ScopeGlobal<'_, '_, NodeB> = heap.scope_shared(|s| {
+            let out = (0..400_000).map(|_| s.alloc(Node { witness: w.clone(), out: vec![] }).into()).collect();
+            s.global(s.alloc(Node { witness: w.clone(), out }))
+        });
+        heap.collect();
+        assert_eq!(started(THREADS.get()), MOST - THREADS.get(), "a large one starts them all");
+        drop(root);
+    });
+    assert_eq!(started(THREADS.get()), 0, "they end with their heap");
+}

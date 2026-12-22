@@ -93,4 +93,4 @@ Heap::new(std::num::NonZeroUsize::MIN, |mut heap| heap.scope(|s| {
 ## 线程
 
 `Heap` 是 `Sync` 的。任意多个线程都可以开 `heap.scope_shared(|s| ..)`（或带线程自己 `Tlab` 的 `scope_shared_in`）；共享
-scope 里不能回收，回收（`&mut Heap`）会等所有共享 scope 都结束。回收线程是堆自己的线程池：第一次回收时启动，两次回收之间挂起。
+scope 里不能回收，回收（`&mut Heap`）会等所有共享 scope 都结束。回收线程是堆自己的线程池：回收大到用得上时才逐个启动，两次回收之间挂起。
