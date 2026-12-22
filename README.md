@@ -109,7 +109,7 @@ in time. `heap.su_current()` gives two numbers, worked out at each call and roun
 
 | | What it is | In bytes |
 | --- | --- | --- |
-| `total` | everything the heap holds: whole blocks with their holes and spares, large objects, bytes charged with `charge_external` | `heap.used()` |
+| `total` | everything the heap holds: whole blocks with their holes and spares, large objects, bytes charged with `charge_external` or `charge_held` | `heap.used()` |
 | `effective` | what its objects take of that, without free space and fragmentation; garbage counts until it is collected | `heap.effective()` |
 
 `heap.watch_su(number, trigger, &levels, hook)` calls a hook on a change in either of them, at each of its levels (`su`) apart. The
