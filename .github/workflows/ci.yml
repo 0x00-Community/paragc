@@ -29,7 +29,8 @@ defaults:
 env:
   # values: what differs between repositories
   X86_RUNNER: '["self-hosted","Linux","X64","dopame-linux-x64"]'
-  ARM_RUNNER: '["self-hosted","macOS","ARM64","dopame-mac-arm64"]'
+  # GitHub's runner while the self-hosted Mac is offline: '["self-hosted","macOS","ARM64","dopame-mac-arm64"]'
+  ARM_RUNNER: '"macos-15"'
   ARM_RUNNER_NAME: dopame-mac-arm64-paragc
   # Linux build libraries for a GitHub-hosted runner (.248 has them)
   APT_PACKAGES: ''
