@@ -682,18 +682,20 @@ impl Moves {
     /// One round: MOVERS mutators keep moving / making / discarding (STEPS steps per scope), stopping after MUTATES scopes and only once
     /// `background` has finished; the background thread starts after the mutators have run a while (so the two overlap).
     fn round<'h>(&self, heap: &Heap<'h>, board: &ScopeGlobal<'h, 'h, BoardB>, round: usize, background: impl FnOnce(&Heap<'h>) + Send) {
-        let started = std::sync::atomic::AtomicBool::new(false);
+        let (start, started) = std::sync::mpsc::channel();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
-            let (started, done) = (&started, &done);
+            let done = &done;
             for t in 0..MOVERS {
+                let start = start.clone();
                 s.spawn(move || {
                     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ u64::try_from((round << 8) | t).expect("small"));
                     let mut tlab = paragc::Tlab::default();
                     let mut i = 0;
                     while i < MUTATES || !done.load(Ordering::Acquire) {
                         if i == MUTATES / 4 {
-                            started.store(true, Ordering::Release);
+                            // The first of them is waited for
+                            let _ = start.send(());
                         }
                         i += 1;
                         heap.scope_shared_in(&mut tlab, |m| {
@@ -712,9 +714,7 @@ impl Moves {
                 });
             }
             s.spawn(move || {
-                while !started.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
+                started.recv().expect("a mover is under way");
                 background(heap);
                 done.store(true, Ordering::Release);
             });
@@ -1410,26 +1410,28 @@ fn list_addrs<'h>(heap: &Heap<'h>, root: &ScopeGlobal<'h, 'h, NodeB>) -> Vec<usi
 /// When the last young collection kept nearly everything, this one does not move young objects (promotion in place); with low survival they move as usual.
 #[test]
 fn young_collection_promotes_in_place_when_most_survive() {
+    // Survival is judged by the blocks taken, so the lists have to fill some
+    const LEN: u64 = if cfg!(miri) { 2_000 } else { LIST_LEN };
     let mut heap = unsafe { Heap::new_unchecked(THREADS) };
-    let first = build_list(&heap, LIST_LEN);
+    let first = build_list(&heap, LEN);
     heap.collect_young();
     // All survived: the next one does not move
-    let second = build_list(&heap, LIST_LEN);
+    let second = build_list(&heap, LEN);
     let before = list_addrs(&heap, &second);
     heap.collect_young();
     assert_eq!(list_addrs(&heap, &second), before, "the last round all survived, yet this round still moves");
-    assert_eq!(sum_list(&heap, &first), LIST_LEN * (LIST_LEN - 1) / 2);
-    assert_eq!(sum_list(&heap, &second), LIST_LEN * (LIST_LEN - 1) / 2);
+    assert_eq!(sum_list(&heap, &first), LEN * (LEN - 1) / 2);
+    assert_eq!(sum_list(&heap, &second), LEN * (LEN - 1) / 2);
     // This round is nearly all garbage: low survival, so the round after moves as usual
     heap.scope_shared(|m| {
-        for value in 0..LIST_LEN * 8 {
+        for value in 0..LEN * 8 {
             m.alloc(Node { value, next: None });
         }
     });
     heap.collect_young();
-    let third = build_list(&heap, LIST_LEN / 8);
+    let third = build_list(&heap, LEN / 8);
     let before = list_addrs(&heap, &third);
     heap.collect_young();
     assert_ne!(list_addrs(&heap, &third), before, "the last round was nearly all garbage, yet this round did not move");
-    assert_eq!(sum_list(&heap, &third), (LIST_LEN / 8) * (LIST_LEN / 8 - 1) / 2);
+    assert_eq!(sum_list(&heap, &third), (LEN / 8) * (LEN / 8 - 1) / 2);
 }

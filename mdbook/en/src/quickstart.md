@@ -96,4 +96,4 @@ Inside an exclusive scope (`s.collect…()`) or on the heap between scopes (`hea
 
 `Heap` is `Sync`. Open `heap.scope_shared(|s| ..)` (or `scope_shared_in` with a thread's own `Tlab`) from as many threads
 as you like; a shared scope cannot collect, and a collection (`&mut Heap`) waits until every shared scope has ended.
-Collector threads are a pool owned by the heap: they start at the first collection and park between collections.
+Collector threads are a pool owned by the heap: each starts at the first collection large enough to need it, and they park between collections.

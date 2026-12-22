@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::process::Command;
 
-use paragc::{AllocError, Heap, Trace, Tracer};
+use paragc::{AllocError, Heap, ScopeGlobal, Slot, Trace, Tracer, brand};
 
 const CASE: &str = "PARAGC_OUT_OF_MEMORY_CASE";
 /// Room for the process, a pool and a few chunks of blocks, but not for what the cases ask for
@@ -41,6 +41,53 @@ fn address_space_for_cross_heaps_is_refused() {
     a_large_object_is_refused();
 }
 
+#[derive(Trace)]
+struct Link<'heap, 'scope>(Slot<'heap, 'scope, Link<'heap, 'scope>>);
+
+brand!(LinkB = for<'heap, 'scope> Link<'heap, 'scope>);
+
+fn collector_threads() -> usize {
+    let names = std::fs::read_dir("/proc/self/task").unwrap().filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok());
+    names.filter(|n| n.starts_with("paragc-")).count()
+}
+
+/// Leaves room for a few stacks: a collection goes on with the threads it gets, and has the others once there is room again.
+fn threads_are_refused() {
+    const MOST: usize = 16;
+    const LISTS: usize = 400;
+    const LINKS: usize = 10_000;
+    const STACKS: u64 = 24 << 20;
+    let limit = |bytes| {
+        let room = libc::rlimit { rlim_cur: bytes, rlim_max: ROOM };
+        // SAFETY: plain values
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const room) }, 0);
+    };
+    Heap::new(NonZeroUsize::new(MOST).unwrap(), |mut heap| {
+        let lists: Vec<ScopeGlobal<'_, '_, LinkB>> = heap.scope_shared(|s| (0..LISTS).map(|_| s.global((1..LINKS).fold(s.alloc(Link(Slot::default())), |head, _| s.alloc(Link(head.into()))))).collect());
+        let pages: u64 = std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').next().unwrap().parse().unwrap();
+        limit(pages * 4096 + STACKS);
+        for _ in 0..3 {
+            heap.mark_concurrently();
+            heap.collect();
+        }
+        let few = collector_threads();
+        limit(ROOM);
+        assert!(few < MOST - 1, "some were refused: there are {few}");
+        heap.collect();
+        assert_eq!(collector_threads(), MOST - 1, "the others start when there is room");
+        heap.scope(|s| {
+            for list in &lists {
+                let mut at = Some(s.scope_in(list));
+                let mut n = 0;
+                while let Some(link) = at {
+                    (n, at) = (n + 1, link.0.get());
+                }
+                assert_eq!(n, LINKS);
+            }
+        });
+    });
+}
+
 /// Runs `body` with [`ROOM`] in a child process, which is this test again.
 fn limited(name: &str, body: fn()) {
     if std::env::var_os(CASE).is_some() {
@@ -56,6 +103,11 @@ fn limited(name: &str, body: fn()) {
 #[test]
 fn large_objects() {
     limited("large_objects", a_large_object_is_refused);
+}
+
+#[test]
+fn collector_threads_the_system_refuses() {
+    limited("collector_threads_the_system_refuses", threads_are_refused);
 }
 
 #[cfg(feature = "crossheap")]

@@ -14,7 +14,7 @@
 //! and the same holds down the chain. Releasing only finalizes, clears start bits and records dirty blocks; their lines are recomputed at the start of the next pause (an allocation buffer may be allocating into them right now).
 //! Lines of released objects stay marked as used until recomputed, so they are never handed out early.
 //!
-//! Termination is decided as in marking: a worker whose own queue is empty and that cannot steal adds 1 to the idle count; all idle ⇒ done (only workers push to the queues).
+//! Workers share the queue of decrements only and keep what those lead to; nobody adds to the queue meanwhile, so a worker that finds it empty is done.
 //!
 //! Finalizing only on the caller's thread ([`crate::Heap::set_parallel_drop`] off): other workers still judge death, clear start bits and compute lines in parallel,
 //! but put dead objects, together with the swept blocks, into a pending list; the caller (worker 0 of the pool) finalizes them before handing the blocks out / back to the system.
@@ -24,11 +24,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::{Layout, alloc, dealloc};
 
 use crossbeam_deque::{Injector, Steal, Worker};
-use crossbeam_utils::{Backoff, CachePadded};
+use crossbeam_utils::Backoff;
 
 #[cfg(all(target_os = "linux", not(miri)))]
 use crate::layout::LARGE_MMAP;
-use crate::layout::{Block, Core, Finalize, GRANULE, Header, State};
+use crate::layout::{Block, Core, Finalize, GRANULE, Header, SOLO_BUDGET, State};
 use crate::mark::{Tracer, TracerInternal};
 use crate::storageunit::Footprint;
 use crate::sync::Pool;
@@ -276,7 +276,7 @@ impl Sweeper {
         if self.is_done() {
             return;
         }
-        pool.run(pool.sized(self.unfinished()), |me| self.work(sink, !parallel_drop && me != 0, me == 0));
+        pool.team(self.unfinished()).run(|me| self.work(sink, !parallel_drop && me != 0, me == 0));
         let backoff = Backoff::new();
         loop {
             self.drain(sink);
@@ -294,8 +294,6 @@ pub struct Releaser<'h> {
     /// Blocks in which objects were released (lines recomputed at the next pause)
     dirty: &'h Injector<Block>,
     footprint: &'h Footprint,
-    workers: usize,
-    idle: CachePadded<AtomicUsize>,
     /// Old means: mark epoch equals this
     epoch: u32,
     /// Parity of the current count
@@ -305,14 +303,38 @@ pub struct Releaser<'h> {
 }
 
 impl<'h> Releaser<'h> {
-    /// With `parallel_drop` false, objects brought to zero are finalized only on the caller's thread.
-    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, workers: usize, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
+    /// `decs`: the objects to decrement (header addresses). With `parallel_drop` false, objects brought to zero are finalized only on the caller's thread.
+    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
         let pending = (!parallel_drop).then(Injector::new);
-        Self { decs, dirty, footprint, workers: workers.max(1), idle: CachePadded::new(AtomicUsize::new(0)), epoch, parity, pending }
+        Self { decs, dirty, footprint, epoch, parity, pending }
     }
 
-    pub fn run(&self, pool: &Pool) {
-        pool.run(self.workers, |me| self.work(if me == 0 { None } else { self.pending.as_ref() }));
+    /// The calling thread first releases alone, up to [`SOLO_BUDGET`] objects; as in marking, others are woken only if work is left then, as many as a heap of `units` deserves.
+    ///
+    /// What an object released leads to stays with its thread, unlike in marking: a tree mostly lies in a few blocks, and threads that release neighbours fight over the same start bits.
+    pub fn run(&self, pool: &Pool, units: usize) {
+        let local = Worker::new_lifo();
+        for _ in 0..SOLO_BUDGET {
+            let Some(addr) = local.pop().or_else(|| self.steal(&local)) else { return };
+            self.one(addr, &local, None);
+        }
+        while let Some(addr) = local.pop() {
+            self.decs.push(addr);
+        }
+        let team = pool.team(units);
+        let (len, done) = (team.len(), AtomicUsize::new(0));
+        team.run(|me| {
+            self.work(if me == 0 { None } else { self.pending.as_ref() });
+            // Those that are done stay until all are: the sweep that follows wants them, and waking them again costs more. On 8 cores of a busy machine a round over a heap of 100 MiB
+            // (young collection, concurrent marking, full collection) took 51 ms when they went to sleep at once and 42 ms so. For now they yield while they wait; they are to
+            // sleep after a short while, woken by the last one
+            done.fetch_add(1, Ordering::AcqRel);
+            let backoff = Backoff::new();
+            while done.load(Ordering::Acquire) < len {
+                backoff.snooze();
+            }
+        });
+        drop(team);
         let Some(pending) = &self.pending else { return };
         loop {
             match pending.steal() {
@@ -325,27 +347,8 @@ impl<'h> Releaser<'h> {
 
     fn work(&self, defer: Option<&Injector<usize>>) {
         let local = Worker::new_lifo();
-        loop {
-            while let Some(addr) = local.pop() {
-                self.one(addr, &local, defer);
-            }
-            if let Some(addr) = self.steal(&local) {
-                self.one(addr, &local, defer);
-                continue;
-            }
-            self.idle.fetch_add(1, Ordering::AcqRel);
-            let backoff = Backoff::new();
-            loop {
-                if self.idle.load(Ordering::Acquire) == self.workers {
-                    return;
-                }
-                if let Some(addr) = self.steal(&local) {
-                    self.idle.fetch_sub(1, Ordering::AcqRel);
-                    self.one(addr, &local, defer);
-                    break;
-                }
-                backoff.snooze();
-            }
+        while let Some(addr) = local.pop().or_else(|| self.steal(&local)) {
+            self.one(addr, &local, defer);
         }
     }
 

@@ -1,8 +1,8 @@
 //! Nothing waits forever: every mix of allocating, collecting, asking and leaving ends within a time limit, and what is alive is still there.
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{self, Arc, Barrier, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -115,7 +115,6 @@ fn threads_allocate_while_others_mark_and_sweep() {
                             shared.mark_concurrently();
                             shared.sweep_concurrently();
                             let _ = (shared.su_current(), shared.stats());
-                            thread::yield_now();
                         }
                     });
                     mutators.into_iter().map(|m| m.join().expect("a mutator")).collect()
@@ -131,16 +130,16 @@ fn threads_allocate_while_others_mark_and_sweep() {
 fn marking_waits_for_a_scope_that_ends_later() {
     ends(|threads| {
         Heap::new(threads, |heap| {
-            let entered = Barrier::new(2);
+            let (enter, entered) = mpsc::channel();
             thread::scope(|t| {
                 t.spawn(|| {
                     heap.scope_shared(|s| {
-                        entered.wait();
+                        enter.send(()).expect("it is waited for");
                         thread::sleep(Duration::from_millis(50));
                         let _ = list(s, PER_ROUND, None);
                     });
                 });
-                entered.wait();
+                entered.recv().expect("the scope is open");
                 assert!(heap.mark_concurrently());
             });
         });
@@ -191,27 +190,27 @@ fn a_threshold_smaller_than_a_block_does_not_collect_in_a_circle() {
 #[test]
 fn a_hook_waits_for_another_thread_of_the_same_heap() {
     ends(|threads| {
-        let (first, other) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let ((hook, hooked), ended) = (mpsc::channel(), Arc::new(AtomicBool::new(false)));
         Heap::new(threads, |mut heap| {
-            let (once, ended) = (Arc::clone(&first), Arc::clone(&other));
+            let (first, over) = (AtomicBool::new(true), Arc::clone(&ended));
             heap.watch_su(0, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, &[NonZeroUsize::MIN], move |_| {
-                if once.swap(false, Ordering::AcqRel) {
-                    while !ended.load(Ordering::Acquire) {
-                        thread::yield_now();
+                if first.swap(false, Ordering::AcqRel) {
+                    hook.send(thread::current()).expect("the other thread waits for it");
+                    while !over.load(Ordering::Acquire) {
+                        thread::park();
                     }
                 }
             });
-            let shared = &heap;
+            let (shared, ended) = (&heap, &ended);
             thread::scope(|t| {
                 t.spawn(|| shared.scope_shared(|s| _ = list(s, PER_ROUND, None)));
-                t.spawn(|| {
-                    while first.load(Ordering::Acquire) {
-                        thread::yield_now();
-                    }
+                t.spawn(move || {
+                    let waiting = hooked.recv().expect("a hook is called");
                     shared.scope_shared(|s| _ = list(s, PER_ROUND, None));
                     shared.request_collect();
                     shared.sweep_concurrently();
-                    other.store(true, Ordering::Release);
+                    ended.store(true, Ordering::Release);
+                    waiting.unpark();
                 });
             });
         });
@@ -292,14 +291,16 @@ fn heaps_that_hold_each_other_are_collected_in_turn() {
 /// not told again from inside, ends, and loses nothing.
 #[test]
 fn a_hook_that_uses_its_heap_all_the_same() {
+    const LINKS: usize = if cfg!(miri) { 2_000 } else { 200_000 };
     ends(|threads| {
-        let (home, told) = (Arc::new(OnceLock::<sync::Weak<Heap<'static>>>::new()), Arc::new(AtomicUsize::new(0)));
+        let (home, told) = (Arc::new(AtomicPtr::<Heap<'static>>::default()), Arc::new(AtomicUsize::new(0)));
         // SAFETY: only this heap's references are used with it
         let mut heap = unsafe { Heap::new_unchecked(threads) };
         let depth = AtomicUsize::new(0);
         let (reach, seen) = (Arc::clone(&home), Arc::clone(&told));
         let within = move || {
-            let Some(heap) = reach.get().and_then(sync::Weak::upgrade) else { return };
+            // SAFETY: null, or the heap below, which stays where it is and is only shared until this is null again
+            let Some(heap) = (unsafe { reach.load(Ordering::Acquire).as_ref() }) else { return };
             seen.fetch_add(1, Ordering::Relaxed);
             assert!(depth.fetch_add(1, Ordering::AcqRel) < 64, "hooks inside hooks");
             let kept = heap.scope_shared(|s| list(s, 100, None));
@@ -312,12 +313,11 @@ fn a_hook_that_uses_its_heap_all_the_same() {
         heap.on_collect_needed(move || within());
         heap.watch_su(0, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, &[1, 8, 64].map(|su| NonZeroUsize::new(su).unwrap()), move |_| again());
         heap.set_collect_threshold(NonZeroUsize::new(1 << 20));
-        let heap = Arc::new(heap);
-        home.set(Arc::downgrade(&heap)).expect("set once");
-        let kept = heap.scope_shared(|s| list(s, 200_000, None));
-        let mut heap = Arc::into_inner(heap).expect("the hooks hold it weakly");
+        home.store((&raw const heap).cast_mut(), Ordering::Release);
+        let kept = heap.scope_shared(|s| list(s, LINKS, None));
+        home.store(std::ptr::null_mut(), Ordering::Release);
         heap.collect();
-        heap.scope(|s| assert_eq!(length(s, &kept), 200_000));
-        assert!(told.load(Ordering::Relaxed) >= 3);
+        heap.scope(|s| assert_eq!(length(s, &kept), LINKS));
+        assert!(told.load(Ordering::Relaxed) >= if cfg!(miri) { 1 } else { 3 });
     });
 }

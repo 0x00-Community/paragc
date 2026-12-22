@@ -32,7 +32,7 @@ env:
   APT_PACKAGES: ''
   CLIPPY_ARGS: --workspace --all-targets --all-features
   NEXTEST_ARGS: --workspace --all-features
-  EXTRA_TESTS: ''
+  EXTRA_TESTS: 'bash .github/ci/share-all.sh'
   BUN_DIR: ''
   BUN_VERSION: ''
   # the same everywhere

@@ -812,6 +812,7 @@ fn in_fixed(addr: usize) -> bool {
 fn promotion_into_attached_cross_heap() {
     young_survivors_promote_into_attached_cross_heap();
     private_writes_into_cross_heap_objects_wait_for_the_next_young_collection();
+    slots_written_over_and_over_keep_the_last_object();
     tails_travel_with_their_objects();
     cross_heap_objects_keep_private_edges();
     handles_live_in_the_cross_heap();
@@ -864,6 +865,43 @@ fn young_survivors_promote_into_attached_cross_heap() {
     drop(keeper);
     heap.collect();
     assert_eq!(cross.stats().live, 0);
+}
+
+/// Written over and over, by private objects that die at once but for the last, in rounds with and without a collection between: from a cross-heap object and from an old private one,
+/// whose slot also holds a cross-heap object at times.
+fn slots_written_over_and_over_keep_the_last_object() {
+    let space = CrossHeapSpace::reserve_fixed().unwrap();
+    let cross = unsafe { space.create_anonymous_unchecked(THREADS) }.unwrap();
+    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    heap.attach_cross_heap(&cross).unwrap();
+    let (shared, private) = heap.scope(|m| (m.global::<SNodeB>(m.alloc_shared(SNode { value: 1, next: None.into() })), m.global::<SNodeB>(m.alloc(SNode { value: 1, next: None.into() }))));
+    heap.collect_young();
+    heap.scope(|m| {
+        assert!(in_fixed(m.scope_in(&shared).as_ptr().addr()), "promoted");
+        assert!(!in_fixed(m.scope_in(&private).as_ptr().addr()), "not shareable, so it stays");
+    });
+    for round in 0..40 {
+        let last = 100 * round + 9;
+        heap.scope(|m| {
+            for value in 100 * round..=last {
+                for holder in [&shared, &private] {
+                    m.scope_in(holder).next.set(m, Some(m.alloc_shared(SNode { value, next: None.into() })));
+                }
+                if value % 3 == 0 {
+                    m.scope_in(&private).next.set(m, Some(m.scope_in(&shared)));
+                }
+            }
+        });
+        match round % 4 {
+            0 | 1 => heap.collect_young(),
+            2 => heap.collect(),
+            _ => {}
+        }
+        heap.scope(|m| {
+            assert_eq!(m.scope_in(&shared).next.get().map(|n| n.value), Some(last), "round {round}");
+            assert_eq!(m.scope_in(&private).next.get().map(|n| n.value), Some(if last % 3 == 0 { 1 } else { last }), "round {round}");
+        });
+    }
 }
 
 fn private_writes_into_cross_heap_objects_wait_for_the_next_young_collection() {
