@@ -479,10 +479,11 @@ pub trait TracerInternal<'t> {
     /// Release mode: when visiting a dead object, put the target of each edge (for slots, the last counted value) into `decs`.
     fn releasing(work: &'t Worker<usize>, decs: &'t mut Vec<usize>) -> Self;
 
-    /// Concurrent marking: the count logging queue (see [`Tracer::log`]).
+    /// Snapshot mode: note the type and the edges of the object visited in `listing`
     fn listing(work: &'t Worker<usize>, listing: &'t mut Listing) -> Self;
     /// Note the type of the object being visited, in snapshot mode.
     fn is_a<T>(&mut self);
+    /// Concurrent marking: the count logging queue (see [`Tracer::log`]).
     fn logging(self, log: Option<&'t Injector<usize>>) -> Self;
 
     /// Group collection: the queue that receives Far targets.
