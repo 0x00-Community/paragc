@@ -1,4 +1,5 @@
 //! Collector threads are woken for work worth sharing: a small heap is marked and released on the calling thread alone, a large one by several.
+#![cfg(not(any(miri, paragc_share_all)))]
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,7 +8,7 @@ use std::thread;
 use paragc::{Heap, ScopeGlobal, Slot, Trace, Tracer, brand};
 
 const THREADS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-const FANOUT: usize = 64;
+const FANOUT: usize = 160;
 /// Collections in which another thread may come too late to find work
 const TRIES: usize = 50;
 /// In [`Seen`], the thread that called
@@ -56,8 +57,8 @@ struct Node<'heap, 'scope> {
 
 brand!(NodeB = for<'heap, 'scope> Node<'heap, 'scope>);
 
-/// Marks a tree of `FANOUT` × `leaves` objects concurrently, then lets go of `gone` of its branches and has them released by count. The threads that marked and that released.
-fn threads_of(leaves: usize, gone: usize) -> [u64; 2] {
+/// Marks a tree of `FANOUT` × `leaves` objects concurrently, then lets go of `gone` leaves of each branch, or of the branches (`None`), and has them released by count. The threads that marked and that released.
+fn threads_of(leaves: usize, gone: Option<usize>) -> [u64; 2] {
     let w = Witness::default();
     Heap::new(THREADS, |mut heap| {
         let root: ScopeGlobal<'_, '_, NodeB> = heap.scope_shared(|s| {
@@ -73,7 +74,14 @@ fn threads_of(leaves: usize, gone: usize) -> [u64; 2] {
         let marked = w.traced.take();
         heap.collect();
         assert_eq!(w.dropped.take(), 0, "all of it is held");
-        heap.scope_shared(|s| s.scope_in(&root).out.iter().take(gone).for_each(|slot| slot.set(s, None)));
+        heap.scope_shared(|s| {
+            for slot in &s.scope_in(&root).out {
+                match gone {
+                    Some(n) => slot.get().expect("a branch").out[..n].iter().for_each(|leaf| leaf.set(s, None)),
+                    None => slot.set(s, None),
+                }
+            }
+        });
         heap.collect_young();
         [marked, w.dropped.take()]
     })
@@ -83,24 +91,22 @@ fn threads_of(leaves: usize, gone: usize) -> [u64; 2] {
 fn a_small_heap_stays_on_the_calling_thread() {
     // The last has more objects than a thread takes on alone, in blocks too few to share
     for leaves in [0, 1, 80] {
-        assert_eq!(threads_of(leaves, FANOUT), [CALLER, CALLER], "{leaves} leaves a branch");
+        assert_eq!(threads_of(leaves, None), [CALLER, CALLER], "{leaves} leaves a branch");
     }
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "too many objects")]
 fn little_to_release_in_a_large_heap_stays_on_the_calling_thread() {
     for _ in 0..10 {
-        assert_eq!(threads_of(2000, 1)[1], CALLER);
+        assert_eq!(threads_of(2000, Some(20))[1], CALLER);
     }
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "too many objects")]
 fn a_large_heap_is_shared_out() {
     let mut most = [0, 0];
     for _ in 0..TRIES {
-        let seen = threads_of(2000, FANOUT);
+        let seen = threads_of(2000, None);
         most = [0, 1].map(|i| most[i].max(seen[i].count_ones()));
         if most.iter().all(|&n| n > 1) {
             return;
@@ -118,9 +124,8 @@ fn started(from: usize) -> usize {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[cfg_attr(miri, ignore = "reads /proc")]
 fn threads_start_when_there_is_work_for_them() {
-    const MOST: usize = 64;
+    const MOST: usize = 6;
     let w = Witness::default();
     Heap::new(NonZeroUsize::new(MOST).unwrap(), |mut heap| {
         for _ in 0..3 {
@@ -130,7 +135,7 @@ fn threads_start_when_there_is_work_for_them() {
         }
         assert_eq!(started(THREADS.get()), 0, "a small heap starts none");
         let root: ScopeGlobal<'_, '_, NodeB> = heap.scope_shared(|s| {
-            let out = (0..400_000).map(|_| s.alloc(Node { witness: w.clone(), out: vec![] }).into()).collect();
+            let out = (0..1_000_000).map(|_| s.alloc(Node { witness: w.clone(), out: vec![] }).into()).collect();
             s.global(s.alloc(Node { witness: w.clone(), out }))
         });
         heap.collect();

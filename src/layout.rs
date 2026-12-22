@@ -61,8 +61,17 @@ pub const LARGE: usize = BLOCK / 2;
 #[cfg(all(target_os = "linux", not(miri)))]
 pub const LARGE_MMAP: usize = 64 * 1024;
 
-/// Estimating collector threads: one more thread is worthwhile only if each gets at least this many blocks / large objects
-pub const UNITS_PER_WORKER: usize = 8;
+/// Tests: whatever can be done by several threads is, however little it is. Most tests have small heaps, which would never see two collector threads at work.
+const SHARE_ALL: bool = cfg!(any(miri, paragc_share_all));
+/// The threads worth waking for this many blocks and large objects. The work gets shorter with each, and waking them and having them agree that nothing is left gets longer, so the best number
+/// goes by the square root. Measured with rounds of a young collection, concurrent marking and a full collection, a tenth of the heap replaced in each, on a machine of 104 cores: 30 MiB did best
+/// with about 7 threads, 100 MiB with 12 and 400 MiB with 25 to 50, and this gives 7, 14 and 28. One thread for every 8 blocks took 5 to 14 times the CPU time and no less time.
+/// With only 8 of the cores none of the numbers tried did better than another there.
+pub fn threads_for(units: usize) -> usize {
+    if SHARE_ALL { units } else { units.isqrt() / 4 }
+}
+/// Items the calling thread marks or releases alone before waking the other collector threads: about the cost of waking them and agreeing that everyone is idle again
+pub const SOLO_BUDGET: usize = if SHARE_ALL { 16 } else { 1 << 12 };
 
 /// Collection trigger floor: no collection while fewer bytes than this were taken since the last one
 pub const MIN_TRIGGER: usize = 4 * 1024 * 1024;

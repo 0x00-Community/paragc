@@ -8,6 +8,7 @@
 //!
 //! Two lock-free structures used inside the heap: the append-only segmented vector [`SegVec`] and the push-only / take-all list [`PushList`].
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ptr::null_mut;
@@ -22,7 +23,7 @@ use std::thread::{self, JoinHandle, Thread};
 
 use crossbeam_utils::{Backoff, CachePadded};
 
-use crate::layout::UNITS_PER_WORKER;
+use crate::layout::threads_for;
 
 /// Low bits of the job word: the number of participants this round (including the caller)
 const ACTIVE_BITS: u32 = 16;
@@ -43,7 +44,7 @@ struct Shared {
     caller: UnsafeCell<Option<Thread>>,
     /// A worker panicked this round
     panicked: AtomicBool,
-    /// A round is running (guards against reentry: concurrent marking calls in through &Heap)
+    /// A [`Team`] of more than the caller exists (concurrent marking and concurrent sweeping may arrive from different threads at once)
     busy: AtomicBool,
     stop: AtomicBool,
 }
@@ -59,7 +60,7 @@ impl Shared {
         (word & !ACTIVE_MASK, usize::try_from(word & ACTIVE_MASK).unwrap_or(usize::MAX))
     }
 
-    /// Main loop of worker `me`, started before the round after generation `seen` is published: however late it gets here, that is the first round it sees.
+    /// Main loop of worker `me`, started in generation `seen`: however late it gets here, it misses no round after that.
     fn serve(&self, me: usize, mut seen: u64) {
         loop {
             let (generation, active) = self.wait(seen);
@@ -106,13 +107,14 @@ impl Shared {
 
 pub struct Pool {
     shared: Arc<Shared>,
-    /// Those started so far; more are only while a round is being set up ([`Busy`])
+    /// Those started so far; more are only by a [`Team`] that has the pool to itself
     workers: SegVec<JoinHandle<()>>,
+    /// The most threads (including the caller)
     threads: usize,
 }
 
 impl Pool {
-    /// At most `threads − 1` workers, each started for the first round that has a place for it: many heaps never need them all, and most programs run on machines with more cores than their heaps have work for.
+    /// At most `threads − 1` workers, each started when there is first work for it ([`Pool::team`]): many heaps never need them all.
     pub fn new(threads: NonZeroUsize) -> Self {
         let shared = Arc::new(Shared {
             task: CachePadded::new(AtomicU64::new(0)),
@@ -127,39 +129,63 @@ impl Pool {
         Self { shared, workers: SegVec::default(), threads: threads.get().min(most) }
     }
 
-    /// The most threads a round can have (including the caller).
-    pub fn threads(&self) -> usize {
-        self.threads
-    }
-
-    /// Start workers until there are `n`. Only while no round runs.
-    fn start(&self, n: usize) {
-        let (seen, _) = self.shared.task();
-        for me in self.workers.len() + 1..=n {
-            let shared = self.shared.clone();
-            self.workers.push(thread::Builder::new().name(format!("paragc-{me}")).spawn(move || shared.serve(me, seen)).expect("start a collector thread"));
+    /// The threads for this much work (blocks + large objects), fewer when there is little. Missing ones are started; when the system has none to give the team has those there are.
+    /// One team at a time has the pool: the work of whoever comes meanwhile is done by the caller alone, who need not wait.
+    pub fn team(&self, units: usize) -> Team<'_> {
+        let want = threads_for(units).clamp(1, self.threads);
+        if want == 1 || self.shared.busy.swap(true, Ordering::Acquire) {
+            return Team { pool: self, len: 1, _one: PhantomData };
         }
+        while self.workers.len() + 1 < want && self.start(self.workers.len() + 1) {}
+        let len = want.min(self.workers.len() + 1);
+        if len == 1 {
+            self.shared.busy.store(false, Ordering::Release);
+        }
+        Team { pool: self, len, _one: PhantomData }
     }
 
-    /// How many threads this much work (blocks + large objects) deserves: fewer when there is little.
-    pub fn sized(&self, units: usize) -> usize {
-        (units / UNITS_PER_WORKER).clamp(1, self.threads())
+    /// Start worker `me`, between rounds; false when the system refuses.
+    fn start(&self, me: usize) -> bool {
+        let shared = self.shared.clone();
+        let (seen, _) = shared.task();
+        let Ok(worker) = thread::Builder::new().name(format!("paragc-{me}")).spawn(move || shared.serve(me, seen)) else { return false };
+        self.workers.push(worker);
+        true
     }
 
-    /// Run `f(worker id)` once on each of `n` threads (including the caller, ids 0..n) and collect the results by id.
-    pub fn run<R: Send>(&self, n: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
-        let n = n.clamp(1, self.threads());
+    /// The pool as it is: it starts no more threads.
+    pub fn settled(mut self) -> Self {
+        self.threads = self.workers.len() + 1;
+        self
+    }
+}
+
+/// The threads that do one piece of work, in as many rounds as it takes: the caller, and workers of a pool that nobody else has meanwhile.
+pub struct Team<'p> {
+    pool: &'p Pool,
+    /// Threads (including the caller)
+    len: usize,
+    /// Rounds are run by one thread, one after the other
+    _one: PhantomData<core::cell::Cell<()>>,
+}
+
+impl Team<'_> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Run `f(thread id)` once on each thread (ids 0..len, 0 is the caller) and collect the results by id.
+    pub fn run<R: Send>(&self, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+        let n = self.len;
         if n == 1 {
             return vec![f(0)];
         }
-        let _busy = Busy::enter(&self.shared.busy);
-        self.start(n - 1);
         let slots: Vec<UnsafeCell<Option<R>>> = (0..n).map(|_| UnsafeCell::new(None)).collect();
         let slots = Slots(&slots);
         let job = |me: usize| slots.put(me, f(me));
         let job: &(dyn Fn(usize) + Sync) = &job;
-        let shared = &*self.shared;
-        // SAFETY: the previous round is fully done (Busy keeps run from reentering), so no worker reads job / caller now;
+        let shared = &*self.pool.shared;
+        // SAFETY: the previous round is fully done (one team at a time, one round at a time), so no worker reads job / caller now;
         // the erased lifetime is upheld by "return only after everyone is done" below
         #[expect(clippy::transmute_ptr_to_ptr, reason = "erasing the lifetime of a dyn cannot be done with as")]
         unsafe {
@@ -171,7 +197,7 @@ impl Pool {
         let active = u64::try_from(n).unwrap_or(ACTIVE_MASK);
         let word = shared.task.load(Ordering::Relaxed);
         shared.task.store(((word & !ACTIVE_MASK) + GENERATION) | active, Ordering::Release);
-        for w in self.workers.iter().take(n - 1) {
+        for w in self.pool.workers.iter().take(n - 1) {
             w.thread().unpark();
         }
         let mine = catch_unwind(AssertUnwindSafe(|| job(0)));
@@ -191,23 +217,11 @@ impl Pool {
     }
 }
 
-/// Marks a round as in progress: one round at a time.
-struct Busy<'a>(&'a AtomicBool);
-
-impl<'a> Busy<'a> {
-    /// Wait until no other round is running (concurrent marking and concurrent sweeping may arrive from different threads at once).
-    fn enter(flag: &'a AtomicBool) -> Self {
-        let backoff = Backoff::new();
-        while flag.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            backoff.snooze();
-        }
-        Self(flag)
-    }
-}
-
-impl Drop for Busy<'_> {
+impl Drop for Team<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if self.len > 1 {
+            self.pool.shared.busy.store(false, Ordering::Release);
+        }
     }
 }
 

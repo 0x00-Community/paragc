@@ -38,12 +38,12 @@ use crate::heap::{Inner, Promoter};
 #[cfg(crossheap)]
 #[cfg(crossheap)]
 use crate::layout::PHeader;
-use crate::layout::{Block, Claim, Header, Pages};
+use crate::layout::{Block, Claim, Header, Pages, SOLO_BUDGET};
 #[cfg(crossheap)]
 use crate::shm::Region;
 #[cfg(crossheap)]
 use crate::shm::WINDOWS;
-use crate::sync::{Pool, SegVec};
+use crate::sync::{SegVec, Team};
 use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 
 /// A type that can live in the heap. Generate it with `#[derive(Trace)]`; do not write it by hand.
@@ -1059,10 +1059,6 @@ impl<'g> Crew<'g> {
     }
 }
 
-/// Items the calling thread marks alone before waking the other collector threads (see [`Marking::run`]): about the cost of waking them and agreeing that
-/// everyone is idle again
-pub const SOLO_BUDGET: usize = 1 << 12;
-
 pub struct Marking<'g> {
     crew: Crew<'g>,
     epoch: u32,
@@ -1233,15 +1229,15 @@ impl<'g> Marking<'g> {
     /// Mark from the grey queue until every worker is idle; then, when ephemeron keys are weak, resolve the pending entries until a pass reaches no new key.
     ///
     /// The calling thread first marks alone (see [`Marking::solo`]); the other workers are woken only if work is left after [`SOLO_BUDGET`] items.
-    pub fn run(&self, pool: &Pool) {
-        self.round(pool, false);
+    pub fn run(&self, team: &Team<'_>) {
+        self.round(team, false);
         if self.ephemeral == Ephemeral::Exact {
-            self.fixpoint(pool);
+            self.fixpoint(team);
         }
     }
 
     /// One marking round. `again`: a later round of the same collection (the roots were relocated by the first).
-    fn round(&self, pool: &Pool, again: bool) {
+    fn round(&self, team: &Team<'_>, again: bool) {
         self.crew.reset();
         // Cross-heap promotion and crossing reports keep their own per-worker state: those collections keep the plain parallel round
         #[cfg(crossheap)]
@@ -1252,12 +1248,12 @@ impl<'g> Marking<'g> {
         if alone && self.solo(again) {
             return;
         }
-        pool.run(self.crew.len(), |me| self.work(me, alone || again));
+        team.run(|me| self.work(me, alone || again));
     }
 
     /// Ephemerons after a round: entries whose key got reached are made live (key and value traced on worker 0's queue and copy buffer, as in [`Marking::solo`]) and another
     /// round marks from their values; a pass that reaches no key ends it, and the entries still pending are dead.
-    fn fixpoint(&self, pool: &Pool) {
+    fn fixpoint(&self, team: &Team<'_>) {
         loop {
             let mut pending = Vec::new();
             for cell in &self.pending {
@@ -1293,7 +1289,7 @@ impl<'g> Marking<'g> {
             cell.extend(dead);
             cell.extend(found);
             self.put_back(0, local, copier);
-            self.round(pool, true);
+            self.round(team, true);
         }
     }
 
@@ -1544,11 +1540,11 @@ impl<'h> Marker<'h> {
     }
 
     /// Mark from `roots` (index in the group, object header address) until every worker is idle.
-    pub fn run(&self, pool: &Pool, roots: &[(usize, usize)]) {
+    pub fn run(&self, team: &Team<'_>, roots: &[(usize, usize)]) {
         for &(m, header) in roots {
             self.visit(m, header, |item| self.crew.grey.push(item));
         }
-        pool.run(self.crew.len(), |me| {
+        team.run(|me| {
             let local = self.crew.take(me);
             self.crew.drain(me, &local, |item| self.scan(item, &local));
         });

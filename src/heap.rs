@@ -30,7 +30,7 @@ use std::fs::File;
 use std::io;
 #[cfg(crossheap)]
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::{Backoff, CachePadded};
@@ -64,9 +64,8 @@ pub struct Heap<'heap> {
     /// The heap's brand: [`ScopeGlobal`]s and [`Weak`]s carry it, so they are used only with this heap
     _brand: PhantomData<Tag<'heap>>,
     /// Collect with at most this many threads
-    threads: NonZeroUsize,
     /// Collector thread pool: threads start when a collection first needs them
-    pool: OnceLock<Pool>,
+    pool: Pool,
     /// The epoch of the last completed marking (from 1; lines with older marks are free)
     epoch: u32,
     /// The epoch being marked concurrently; 0 = none
@@ -283,8 +282,7 @@ impl<'heap> Heap<'heap> {
     fn build(threads: NonZeroUsize) -> Self {
         Self {
             _brand: PhantomData,
-            threads,
-            pool: OnceLock::new(),
+            pool: Pool::new(threads),
             epoch: 1,
             marking: AtomicU32::new(0),
             gate: CachePadded::new(AtomicU64::new(0)),
@@ -500,10 +498,6 @@ impl<'heap> Heap<'heap> {
         }
     }
 
-    fn pool(&self) -> &Pool {
-        self.pool.get_or_init(|| Pool::new(self.threads))
-    }
-
     /// Blocks and large objects, swept or not: what the number of collector threads goes by ([`Pool::sized`]).
     fn extent(&self) -> usize {
         self.blocks.len() + self.large.len() + self.sweeper.unfinished()
@@ -549,9 +543,9 @@ impl<'heap> Heap<'heap> {
         // SAFETY: as above
         Marking::seed(&self.grey, &unsafe { self.handles.settle() }, epoch);
         self.gate.fetch_and(!REQUEST, Ordering::AcqRel);
-        let pool = self.pool();
         // The snapshot is all there is to mark: what is allocated from now on is black
-        Marking::new(pool.sized(self.extent()), epoch, &self.grey).counting(Some(parity)).logging(&self.rc_log).run(pool);
+        let team = self.pool.team(self.extent());
+        Marking::new(team.len(), epoch, &self.grey).counting(Some(parity)).logging(&self.rc_log).run(&team);
         true
     }
 
@@ -838,12 +832,11 @@ impl<'heap> Heap<'heap> {
     /// Concurrent sweeping: on the collector pool, first finish the reference count decrements (cascading releases), then sweep the previous round's remaining blocks and large objects
     /// (mutators may run meanwhile and also sweep along); on return all of the previous round's dead objects are finalized.
     pub fn sweep_concurrently(&self) {
-        let pool = self.pool();
         let swept = !self.decs.is_empty() || !self.sweeper.is_done();
         if !self.decs.is_empty() {
-            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), pool.sized(self.extent()), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(pool);
+            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), self.epoch, self.rc_parity.load(Ordering::Acquire), self.parallel_drop.load(Ordering::Relaxed)).run(&self.pool, self.extent());
         }
-        self.sweeper.finish(pool, self, self.parallel_drop.load(Ordering::Relaxed));
+        self.sweeper.finish(&self.pool, self, self.parallel_drop.load(Ordering::Relaxed));
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
         if swept {
             self.external_live.store(self.units.footprint().outside(), Ordering::Relaxed);
@@ -938,10 +931,9 @@ impl<'heap> Heap<'heap> {
         let (pending, handle_roots) = self.take_pending_handles();
         let counting = *self.rc_valid.get_mut();
         let parity = *self.rc_parity.get_mut();
-        let pool = self.pool.get_or_init(|| Pool::new(self.threads));
-        let workers = pool.sized(self.blocks.len() + self.large.len());
+        let team = self.pool.team(self.blocks.len() + self.large.len());
         // While a promoted object is scanned, each of its edges is incremented (young objects' edges are counted from promotion on)
-        let mark = Marking::new(workers, epoch, &self.grey).counting(counting.then_some(parity)).ephemerons(self.young_ephemerons()).young();
+        let mark = Marking::new(team.len(), epoch, &self.grey).counting(counting.then_some(parity)).ephemerons(self.young_ephemerons()).young();
         let moved = AtomicUsize::new(0);
         if mode == YoungEvacuation::Off {
             // SAFETY: &mut self ⇒ no mutators
@@ -950,7 +942,7 @@ impl<'heap> Heap<'heap> {
             // SAFETY: as above
             Marking::seed(&self.grey, &unsafe { self.handles.settle() }, epoch);
             Marking::seed_slots(&self.grey, &remembered, epoch);
-            mark.run(pool);
+            mark.run(&team);
         } else {
             // Every block taken for allocation since the last collection is evacuated (old objects in it do not move: they were marked long ago this round); objects move into available and new blocks
             let young: Vec<Block> = self.blocks.take();
@@ -975,8 +967,9 @@ impl<'heap> Heap<'heap> {
             let mark = mark.evacuating(&self.roots, &self.available, &self.blocks, &self.pages, &moved, epoch).relocating_slots(slots).relocating_handles(&self.handles);
             #[cfg(crossheap)]
             let mark = mark.promoting(cross.as_deref(), &self.pinning).handle_roots(&handle_roots);
-            mark.run(pool);
+            mark.run(&team);
         }
+        drop(team);
         #[cfg(crossheap)]
         self.settle_pins(None, parity);
         #[cfg(crossheap)]
@@ -1144,8 +1137,7 @@ impl<'heap> Heap<'heap> {
         let roots = unsafe { self.roots.settle() };
         let marking = *self.marking.get_mut();
         let epoch = if marking == 0 { self.next_epoch() } else { marking };
-        let pool = self.pool.get_or_init(|| Pool::new(self.threads));
-        let workers = pool.sized(self.blocks.len() + self.large.len());
+        let team = self.pool.team(self.blocks.len() + self.large.len());
         // Swept available blocks unused since: without concurrent marking, the sparse ones are picked for evacuation and the rest become destinations
         let available = self.take_available();
         let targets = Injector::new();
@@ -1178,19 +1170,20 @@ impl<'heap> Heap<'heap> {
         #[cfg(crossheap)]
         let crossing = Injector::new();
         // Ephemeron keys are weak only stop-the-world: concurrent marking (and the end of it) keeps them strongly
-        let mark = Marking::new(workers, epoch, &self.grey).counting(count).ephemerons(!concurrent);
+        let mark = Marking::new(team.len(), epoch, &self.grey).counting(count).ephemerons(!concurrent);
         #[cfg(crossheap)]
         let mark = mark.crossing(self.cross.is_some().then_some(&crossing));
         let moved = AtomicUsize::new(0);
         Marking::seed(&self.grey, &pinned, epoch);
         if evacuate > 0 {
-            mark.evacuating(&self.roots, &targets, &self.blocks, &self.pages, &moved, self.epoch).run(pool);
+            mark.evacuating(&self.roots, &targets, &self.blocks, &self.pages, &moved, self.epoch).run(&team);
         } else {
             if marking == 0 {
                 Marking::seed(&self.grey, &roots, epoch);
             }
-            mark.run(pool);
+            mark.run(&team);
         }
+        drop(team);
         if concurrent {
             self.settle_concurrent_log(epoch);
         }
@@ -1306,9 +1299,8 @@ impl<'heap> Heap<'heap> {
                 if h.grey.is_empty() {
                     continue;
                 }
-                let pool = h.pool();
-                let workers = pool.sized(h.blocks.len() + h.large.len());
-                Marking::new(workers, epoch, &h.grey).counting(Some(h.rc_parity.load(Ordering::Acquire))).grouping(&found).run(pool);
+                let team = h.pool.team(h.blocks.len() + h.large.len());
+                Marking::new(team.len(), epoch, &h.grey).counting(Some(h.rc_parity.load(Ordering::Acquire))).grouping(&found).run(&team);
             }
             for (table, header) in Self::drain(&found) {
                 // Heaps outside the group are not part of this collection; their entries are their own roots, nothing to do
@@ -1413,8 +1405,8 @@ impl Sink for Heap<'_> {
 
 impl Drop for Heap<'_> {
     fn drop(&mut self) {
-        // A heap that never collected does not start threads just to finalize
-        let pool = self.pool.take().unwrap_or_else(|| Pool::new(NonZeroUsize::MIN));
+        // No threads are started just to finalize
+        let pool = core::mem::replace(&mut self.pool, Pool::new(NonZeroUsize::MIN)).settled();
         let parallel_drop = *self.parallel_drop.get_mut();
         // The blocks are unmapped as a whole right after, so returned ones need no madvise first
         self.pages.set_warm_cap(usize::MAX);
@@ -2149,8 +2141,7 @@ pub struct Inner {
     window: NonNull<u8>,
     layout: WindowLayout,
     backing: Backing,
-    threads: NonZeroUsize,
-    pool: OnceLock<Pool>,
+    pool: Pool,
     /// Types seen by this process: (address of the type name, type number)
     types: SegVec<(usize, u32)>,
     /// An allocation buffer reused by scope
@@ -2175,7 +2166,7 @@ impl Inner {
     /// Window `index` is already mapped onto `backing`; with `fresh` write a new superblock, otherwise check it. On error, drop gives the window back.
     pub fn new(space: Arc<Space>, index: usize, backing: Backing, threads: NonZeroUsize, fresh: bool) -> io::Result<Self> {
         let window = NonNull::new(space.region().window(index)).expect("the window address is non-null");
-        let mut me = Self { space, index, window, layout: WindowLayout::new(), backing, threads, pool: OnceLock::new(), types: SegVec::default(), spare: AtomicPtr::new(null_mut()), slot: ATTACH_CAP, born: std::time::Instant::now(), checked: AtomicU64::new(0) };
+        let mut me = Self { space, index, window, layout: WindowLayout::new(), backing, pool: Pool::new(threads), types: SegVec::default(), spare: AtomicPtr::new(null_mut()), slot: ATTACH_CAP, born: std::time::Instant::now(), checked: AtomicU64::new(0) };
         if fresh {
             me.backing.commit(0, PAGE);
             // SAFETY: a new heap; the first page of the window just got memory and nobody reads it yet
@@ -2542,10 +2533,6 @@ impl Inner {
         usize::try_from(off).is_ok_and(|o| o / WINDOW == self.index)
     }
 
-    fn pool(&self) -> &Pool {
-        self.pool.get_or_init(|| Pool::new(self.threads))
-    }
-
     /// Make a part cover at least up to window offset `end`.
     fn commit(&self, segment: Segment, end: usize) {
         let committed = &self.sup().committed[segment.index()];
@@ -2811,9 +2798,10 @@ impl Inner {
         roots.extend(extra.iter().map(|&data| (0, PHeader::of(core::ptr::with_exposed_provenance(data)).expose_provenance())));
         let marked: Vec<Member<'_>> = members.iter().zip(&epochs).map(|(&heap, &epoch)| Member { heap, epoch }).collect();
         let found = Injector::new();
-        let pool = members[0].pool();
         let grey = Injector::new();
-        Marker::new(&marked, (members.len() > 1).then_some(&found), &grey, pool.sized(blocks)).reporting_private(private).run(pool, &roots);
+        let team = members[0].pool.team(blocks);
+        Marker::new(&marked, (members.len() > 1).then_some(&found), &grey, team.len()).reporting_private(private).run(&team, &roots);
+        drop(team);
         if members.len() > 1 {
             Self::reregister(members, &found);
         }
@@ -2862,12 +2850,10 @@ impl Inner {
         let sup = self.sup();
         let spare = if shrink { 0 } else { (usize::try_from(sup.allocated.load(Ordering::Relaxed)).unwrap_or(usize::MAX) / BLOCK).max(MIN_SPARE_BLOCKS) };
         let blocks = sup.blocks.load(Ordering::Acquire) as usize;
-        let pool = self.pool();
-        let workers = pool.sized(blocks);
         // Empty the available stack; blocks with free lines are pushed again by sweeping
         sup.available.store(0, Ordering::Release);
         let cursor = AtomicUsize::new(0);
-        let swept = pool.run(workers, |_| self.sweep_some(&cursor, blocks, epoch));
+        let swept = self.pool.team(blocks).run(|_| self.sweep_some(&cursor, blocks, epoch));
         let (mut live, mut empty) = (0, Vec::new());
         for (bytes, dead, emptied) in swept {
             live += bytes;
