@@ -61,21 +61,7 @@ are written, because sweeping frees it with the size its header holds.
 A buffer remembers the heap and the collection count it belongs to. After a collection it starts over, because the
 sweep may have reclassified its block.
 
-## The allocation limit
-
-`Heap::set_limit(Some(bytes))` arms a limit on the bytes the heap holds (`Heap::used`): its blocks (counted where a block
-is taken from and given back to the heap's pages, so blocks the collector opens while evacuating count too) plus its large
-objects. The count does not depend on which collection ran last, and it drops only when sweeping gives blocks back or
-frees large objects. Empty blocks a collection keeps as spares for the next round still count as held until they
-are given back (`Heap::shrink` keeps none). Taking a block for allocation (a swept one or a fresh one) or making a large object checks it; the
-first one past the limit calls the hook set with `Heap::on_limit`, once, on the allocating thread, and the limit disarms
-itself. Arming it again (`Scope::set_limit` works while mutators run) waits for the next block taken past it. Allocation
-inside a block never looks at the limit, and with no limit armed the check is one atomic load per block.
-
-The hook runs inside an allocation, so it must not touch the heap: it sets a flag that the runtime above acts on at a
-safe point or at its next check. j8 uses it for a heap limit: the hook interrupts the running JS, which asks the
-embedder's callback for a new limit and stops the JS when the callback does not raise it. Memory that objects own outside
-the heap counts only when it is charged (see below). Allocation in a cross-heap is not counted.
+What a heap takes is counted in [storage units](storage-units.md); that page also covers the hooks that watch it, and how to limit a heap.
 
 ## Bytes outside the heap
 
@@ -84,7 +70,7 @@ a program that makes and drops big buffers and little else never makes a collect
 late. `Scope::charge_external(bytes)` (or `Heap::charge_external`) tells it. The bytes then count like a large object
 made now:
 
-- in `Heap::used`, so against the limit (the limit hook can fire on the charge);
+- in `Heap::used`, so in both measures of the [storage units](storage-units.md) (a hook can run on the charge);
 - towards the collection threshold;
 - in the growth policy, once they survive a collection.
 
@@ -97,7 +83,7 @@ memory that moves between heaps.
 A runtime that must refuse an allocation over its limit (a JavaScript `RangeError`) cannot always collect on the spot.
 `Heap::taken_since_collection` (also on `Scope`) is what the collection threshold is compared with: the bytes taken in
 blocks and large objects plus the bytes charged since the last collection. It bounds the garbage among newly made
-objects, so the runtime can tell whether the collection it is waiting for may bring `used` back under the limit.
+objects, so the runtime can tell whether the collection it is waiting for may bring usage back under it.
 
 ## The collection threshold
 
@@ -109,8 +95,7 @@ last collection plus the charged bytes that survived it, times `GROWTH`, at leas
 The first block taken or large object made past it calls the hook set with `Heap::on_collect_needed`, once, on the
 allocating thread; `Heap::request_collect()` (also `Scope::request_collect`) calls the same hook from any thread, for a
 host's memory-pressure signal or a test's `gc()`. The hook is not called again until a collection runs, and every
-collection (full, young, inside a scope or not) arms it again. Unlike the allocation limit, which disarms for good,
-this one keeps watching.
+collection (full, young, inside a scope or not) arms it again.
 
 paragc has no safepoints of its own (stop-the-world is a `&mut` borrow), so the hook must not touch the heap: it tells the
 runtime, which collects at its next safe point, where everything it holds is reachable from roots. j8 interrupts the

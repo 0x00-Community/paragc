@@ -48,7 +48,7 @@ paragc 的每一部分都要守住下面几条。违反其中任何一条的设�
 | 🔒 **借用即独占** | `Heap::collect(&mut self)` 不可能和 `scope` 重叠：借用检查器就是「停住世界」，没有安全点协议，也没有锁。 |
 | 🌊 **并发标记** | `Heap::mark_concurrently(&self)` 在 mutator 照常跑的同时标记（`Slot` 写入走初始快照写屏障、新对象黑分配）。mutator 只在开头短暂握手时等一下。 |
 | 🧹 **并发清扫** | `Heap::finish_marking(&mut self)` 只做标记收尾、把块交给清扫器；mutator 要块时顺手扫（惰性清扫），`Heap::sweep_concurrently(&self)` 在线程池上扫剩下的。两者都用上，停顿只剩清空灰队列。析构缺省在全部回收线程上并行跑；`Heap::set_parallel_drop(false)` 改成只在调用回收 / `sweep_concurrently` 的线程上析构（判死、算行照旧并行），析构要释放 mutator 线程分配的内存时用它，免得跨线程释放让分配器争用。 |
-| 🚧 **分配上限** | `Heap::set_limit(Some(bytes))` 给堆持有的字节（块加大对象，`Heap::used`）设上限；越过之后取的第一个块或大对象在分配线程上调一次 `Heap::on_limit` 的钩子，并解除上限。只有取块时才检查，块内分配没有多出开销。运行时用它中止长过堆上限的 JS；cross-heap 里的分配不计入。 |
+| 📐 **存储单元（SU）** | 堆知道自己占了多少，单位 128 KiB：持有的总量，以及对象真正用掉的部分。用量升到阈值、降到阈值以下或涨得太快时，钩子会通知宿主。[详见下文](#-存储单元su)。 |
 | ⏰ **回收阈值** | `Heap::set_collect_threshold(Some(bytes))` 设定上次回收以来新占用多少字节就该回收（缺省用 `collect_if_needed` 的增长策略：存活字节 × `GROWTH`）。越过之后取的第一个块或大对象在分配线程上调一次 `Heap::on_collect_needed` 的钩子，`Heap::request_collect()` 可以从任何线程手动触发；每次回收后重新武装，`collect_if_needed` 用的是同一个阈值。paragc 自己没有安全点：钩子只通知上层运行时，由它在下一个安全点回收。 |
 | 🏃 **并行回收** | 每个堆一个常驻线程池（两次回收之间线程挂起）。标记：每个工人一个 crossbeam 工作窃取双端队列、成批偷；清扫（含析构）：块按批分给同一批工人。 |
 | 🏷️ **带Brand的 Handle** | `ScopeLocal<'heap, 'scope, T>` 逃不出 `scope` 的闭包；`ScopeGlobal<'heap, 'heap, B>` 不带生命周期，可以存在任何地方、跨线程传。 |
@@ -65,27 +65,110 @@ paragc 的每一部分都要守住下面几条。违反其中任何一条的设�
 ## 🚀 用法
 
 ```rust
-use paragc::{ScopeLocal, Heap, ScopeGlobal, Trace, brand};
+use paragc::{Heap, ScopeGlobal, Slot, Trace, brand};
 
 #[derive(Trace)]
 struct Node<'heap, 'scope> {
     value: u64,
-    next: Option<ScopeLocal<'heap, 'scope, Node<'heap, 'scope>>>,
+    next: Slot<'heap, 'scope, Node<'heap, 'scope>>,
 }
 
-// 根Handle不带 'scope，读出来时由Brand套回去
+// ScopeGlobal 不带 `'scope`，读出来时由 brand 套上当前 scope 的借用
 brand!(NodeB = for<'heap, 'scope> Node<'heap, 'scope>);
 
-let mut heap = Heap::default();
-let list: ScopeGlobal<'heap, 'heap, NodeB> = heap.scope(|m| {
-    let mut head = None;
-    for value in 0..1000 {
-        head = Some(m.alloc(Node { value, next: head }));
-    }
-    m.global(head.unwrap())
+let threads = std::thread::available_parallelism().unwrap();
+let sum = Heap::new(threads, |mut heap| {
+    heap.scope(|s| {
+        let list: ScopeGlobal<'_, '_, NodeB> = {
+            let mut head = None;
+            for value in 0..1000 {
+                head = Some(s.alloc(Node { value, next: head.into() }));
+            }
+            s.scope_out(head.unwrap())
+        };
+        // 回收要独占借用 scope：之前的 ScopeLocal 全部失效，只有根活下来
+        s.collect();
+        let mut sum = 0;
+        let mut cur = Some(s.scope_in(&list));
+        while let Some(n) = cur {
+            sum += n.value;
+            cur = n.next.get();
+        }
+        sum
+    })
 });
-heap.collect();
+assert_eq!(sum, 999 * 1000 / 2);
 ```
+
+## 📐 存储单元（SU）
+
+堆用 128 KiB 一个的**存储单元（SU）**给自己的内存记账，宿主可以按单元卖内存，也能及时知道用量变化。`heap.su_current()` 给出两个数，
+每次调用现算，向上取整：
+
+| | 含义 | 按字节看 |
+| --- | --- | --- |
+| `total` | 堆持有的全部：整块计，连同空洞和备用块，加上大对象和用 `charge_external` 记账的字节 | `heap.used()` |
+| `effective` | 其中对象真正占用的部分，不含空闲空间和碎片；垃圾在回收之前仍算 | `heap.effective()` |
+
+`heap.watch_su(编号, 触发条件, &阈值, 钩子)` 在其中一个量发生变化时调用钩子。一个钩子可以带多个阈值（`su`），各自判断，事件里写明是第几个；
+钩子和阈值的数量都不限：
+
+| `SuEdge` | 什么时候调用 |
+| --- | --- |
+| `Rising`（上升沿） | 用量升到 `su` 或以上 |
+| `Falling`（下降沿） | 用量降到 `su` 以下 |
+| `Growth { within }`（增速） | 在这段时间内增长了 `su` 或更多 |
+
+给堆设一个预警阈值和一个上限，而且垃圾不算在内：
+
+```rust
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use paragc::{Heap, SuEdge, SuMeasure, SuTrigger, Trace};
+
+#[derive(Trace)]
+struct Page([u64; 128]);
+
+/// 宿主给这个钩子定的编号
+const USAGE: u32 = 1;
+/// 程序可以用多少：64 个单元，8 MiB
+const PAID: usize = 64;
+/// 48 个单元时预警，超过上限的第一个单元时处理
+const LEVELS: [NonZeroUsize; 2] = [NonZeroUsize::new(48).unwrap(), NonZeroUsize::new(PAID + 1).unwrap()];
+
+Heap::new(NonZeroUsize::MIN, |mut heap| {
+    let [low, over] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let flags = [Arc::clone(&low), Arc::clone(&over)];
+    // 钩子在分配里面运行：只置标志，每个阈值一个
+    heap.watch_su(USAGE, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, &LEVELS, move |event| {
+        flags[event.level].store(true, Ordering::Relaxed);
+    });
+
+    heap.scope(|s| {
+        for _ in 0..20_000 {
+            let _ = s.alloc(Page([0; 128]));
+            // 运行时的安全点：这里除了根什么都不持有
+            if low.swap(false, Ordering::Relaxed) {
+                // 快用完了：通知买家，或者趁早回收
+            }
+            if over.swap(false, Ordering::Relaxed) {
+                s.shrink();
+                assert!(s.su_current().total <= PAID, "还超：中止程序，或者再卖给它几个单元");
+            }
+        }
+    });
+});
+```
+
+- 钩子在分配或回收里面运行，**不能使用堆**：置一个标志，到安全点再处理。
+- 钩子一直有效。`set_su_level(编号, 第几个, Some(su))` 改其中一个阈值，`None` 撤销它，在 scope 里也能调。`unwatch_su(编号)` 撤掉整个钩子和它的全部阈值。
+- 只在取块、造大对象、记账和清扫结束时查看用量，不逐个对象查看。
+- 堆不会拒绝分配，也不会自己回收：到了阈值怎么办由宿主决定。
+- cross-heap 里的对象不计入。
+
+书里有[专门一章](https://paragc.app238.com/zh-CN/storage-units.html)：到底算了什么、每种触发什么时候再次调用、怎样从 `set_limit` 迁移（它已由存储单元顶替）。
 
 ## 🧠 怎么做的
 
@@ -174,7 +257,8 @@ heap.collect();
 | `young_evacuation_moves_survivors` | 老持有者的槽与根各挂一条年轻链（中间夹垃圾）：`Full` 全搬、槽与根指到新地址；`SkipRemembered` 槽直接指着的头不动、其余搬；`Off` 不动；值都不变，之后引用计数照样收干净 |
 | `medium_objects_overflow_without_wasting_holes` | 块里只剩单行空洞时交替分配小对象与中对象：小对象填进旧空洞，新开的块只够放中对象 |
 | `shrink_keeps_objects_and_reuses_lines` | `shrink` 把空行还给系统后存活对象完好，接着往那些行里分配也对 |
-| `crossing_calls_the_hook_once` · `arming_again_inside_a_scope` · `a_large_object_crosses_too` · `no_limit_no_hook` · `crossing_after_a_young_collection` · `crossing_while_sweeping_lazily` · `used_drops_when_blocks_go_back` | 分配上限：每次越过只调一次钩子，在 scope 里重新设上限，大对象也计入，没设上限时不调；年轻代回收之后、完整回收惰性清扫期间，老对象照样计入；块还回去以后计数下降 |
+| `units_round_up` · `fragmentation_is_in_the_total_and_not_in_the_effective_measure` · `large_objects_count_in_both_until_they_die` · `shared_scopes_count_what_every_thread_made` · `total_drops_when_blocks_go_back` | 存储单元：取整；经过分配、年轻代与完整回收、疏散，有效占用逐字节准确，总量则含空洞；大对象；多线程；块还回去 |
+| `rising_is_told_once_per_crossing` · `rising_after_a_young_collection` · `rising_while_sweeping_lazily` · `a_large_object_rises_too` · `falling_is_told_once_per_crossing` · `a_collection_makes_usage_fall` · `growth_is_told_when_it_is_fast` · `slow_growth_and_one_big_step_after_a_pause` · `levels_move_and_hooks_are_replaced_and_turned_off` · `each_level_of_a_hook_is_told_apart` · `levels_fall_and_grow_apart_too` · `one_level_moves_and_the_others_stay` · `a_hook_taken_away_is_dropped_and_silent` · `threads_that_cross_together_make_one_call` · `hooks_own_what_they_captured` | 存储单元的钩子：每个方向越过一次调一次，反方向不调；年轻代回收之后、惰性清扫期间老对象照样计入；增长快才调、慢不调；改阈值、替换与关闭；一个钩子带多个阈值，各自判断；多线程同时越过只调一次 |
 | `due_calls_the_hook_once` · `every_collection_arms_it_again` · `collecting_inside_the_scope_arms_it_again` · `collect_if_needed_follows_the_threshold` · `the_growth_policy_without_a_threshold` · `a_large_object_counts` · `a_request_calls_the_hook_once_per_round` · `no_hook_no_call` | 回收阈值：每轮只调一次钩子，完整回收、年轻代回收和 scope 里的回收都会重新武装；`collect_if_needed` 在同一个阈值回收，不到阈值不回收；没设阈值时按增长策略；大对象也计入；手动请求每轮只调一次钩子；没设钩子时不调 |
 | `serial_drop_stays_on_the_caller` | 关掉并行析构：引用计数后台释放、年轻 / 完整清扫、堆析构的死对象都在调用方线程上析构，一个不少 |
 | `promoted_slots_remember_young_values` | 第一次完整回收前被年轻回收晋升的持有者，之后写进去的年轻叶子在下一次年轻回收后还活着 |
