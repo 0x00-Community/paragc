@@ -26,8 +26,8 @@
 //!
 //! A new file has no pages; each part extends the file only as far as it is used ([`crate::shm::Region::commit`]). On tmpfs the extended part takes memory right away.
 use core::mem::needs_drop;
-use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::ptr::{NonNull, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::alloc::{Layout, handle_alloc_error};
 #[cfg(any(not(mapped), miri))]
 use std::alloc::{alloc, dealloc};
@@ -130,15 +130,16 @@ pub struct Header {
     core: Core,
     /// Visits the edges in the object's data: tracing (read only) or relocating (exclusive rewrite), depending on the Tracer's mode
     visit: unsafe fn(*mut u8, &mut Tracer<'_>),
-    /// Finalizes the object's data; None when the type needs no destructor. Once moved, this word holds the new address
-    drop: Option<unsafe fn(*mut u8)>,
+    /// Finalizes the object's data (an `unsafe fn(*mut u8)`); null when the type needs no destructor. Once moved, the new address.
+    /// Atomic because a thread may borrow the header while another, which claimed the object, writes here
+    drop: AtomicPtr<()>,
 }
 
 /// Header size in bytes; the object data follows it
 pub const HEADER: usize = size_of::<Header>();
 
 const _: () = assert!(HEADER.is_multiple_of(GRANULE), "object data must be granule aligned");
-const _: () = assert!(size_of::<Option<unsafe fn(*mut u8)>>() == size_of::<*const Header>(), "the forwarding address must fit in the drop word");
+const _: () = assert!(size_of::<unsafe fn(*mut u8)>() == size_of::<*mut ()>(), "a destructor must fit in the word");
 
 /// Result of claiming an object for evacuation.
 pub enum Claim {
@@ -159,7 +160,7 @@ impl core::ops::Deref for Header {
 impl Header {
     /// `mark`: the initial mark epoch.
     pub fn new<T: Trace>(bytes: usize, large: bool, mark: u32) -> Self {
-        Self { core: Core::new(bytes, large, mark), visit: Self::visit_as::<T>, drop: needs_drop::<T>().then_some(Self::drop_as::<T> as unsafe fn(*mut u8)) }
+        Self { core: Core::new(bytes, large, mark), visit: Self::visit_as::<T>, drop: AtomicPtr::new(if needs_drop::<T>() { Self::drop_as::<T> as *mut () } else { null_mut() }) }
     }
 
     /// A shareable object (its type is also [`crate::Shared`]): when a private heap with a cross-heap attached runs a young collection, it is promoted into the [`crate::CrossHeap`].
@@ -167,7 +168,7 @@ impl Header {
     #[cfg(crossheap)]
     pub fn new_shared<T: Trace + crate::Shared>(bytes: usize, large: bool, mark: u32) -> Self {
         const { assert!(!needs_drop::<T>(), "shareable objects must not have destructors") };
-        Self { core: Core::new(bytes, large, mark), visit: Self::visit_shared_as::<T>, drop: None }
+        Self { core: Core::new(bytes, large, mark), visit: Self::visit_shared_as::<T>, drop: AtomicPtr::new(null_mut()) }
     }
 
     /// As [`Header::visit_as`]; when the collector asks for the type ([`Tracer::asking`]) it answers `T` if the object is [`crate::Shared::shareable`] now. SAFETY as for [`Header::visit_as`]
@@ -356,10 +357,11 @@ impl Header {
 
     /// Copy done: write the new address and publish it. SAFETY (caller): this thread claimed it ([`Claim::Mine`]).
     pub unsafe fn forward(this: *const Self, to: *const Self) {
-        // SAFETY: after the claim only this thread writes this word; other threads do not read it before seeing FORWARDED (Release / Acquire)
-        unsafe { (&raw const (*this).drop).cast_mut().cast::<*const Self>().write(to) };
         // SAFETY: this is valid
-        unsafe { &*this }.core.mark.store(FORWARDED, Ordering::Release);
+        let this = unsafe { &*this };
+        // Other threads do not use this word before seeing FORWARDED (Release / Acquire)
+        this.drop.store(to.cast_mut().cast(), Ordering::Relaxed);
+        this.core.mark.store(FORWARDED, Ordering::Release);
     }
 
     /// After marking: the current header if alive (the new header if moved), None if not marked with `epoch`.
@@ -370,8 +372,8 @@ impl Header {
     }
 
     pub fn forwardee(&self) -> *const Self {
-        // SAFETY: called only after seeing FORWARDED, so the new address is written
-        unsafe { (&raw const self.drop).cast::<*const Self>().read() }
+        // Called only after seeing FORWARDED, so the new address is written
+        self.drop.load(Ordering::Relaxed).cast()
     }
 
     /// Visit the object's data (trace or relocate). SAFETY (caller): the object is alive; when relocating the caller holds it exclusively.
@@ -389,8 +391,11 @@ impl Header {
 
     /// Finalize the object's data. SAFETY (caller): the object is dead, never used again, and was not moved.
     pub unsafe fn finalize(this: *const Self) {
-        // SAFETY: see above; drop was generated for the object's own type
-        if let Some(drop) = unsafe { (*this).drop } {
+        // SAFETY: see above
+        let drop = unsafe { &*this }.drop.load(Ordering::Relaxed);
+        if !drop.is_null() {
+            // SAFETY: not moved, so this is what the header was made with, for the object's own type
+            let drop = unsafe { core::mem::transmute::<*mut (), unsafe fn(*mut u8)>(drop) };
             unsafe { drop(Self::data(this)) };
         }
     }
