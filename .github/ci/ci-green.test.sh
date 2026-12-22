@@ -26,11 +26,13 @@ commit() {
   echo "{\"workflow_runs\": [{\"id\": 1, \"event\": \"$1\", \"head_branch\": \"main\", \"status\": \"$2\", \"conclusion\": $3, \"html_url\": \"run-1\"}]}" > "$dir/runs"
   jobs 1 "$4" "$5" "$6"
 }
-# a job is `queued`, `running`, or has ended as its conclusion says; `unassigned` is cancelled before a runner came
+# a job is `queued`, `running`, or has ended as its conclusion says; `unassigned` is cancelled before a runner came, `broken` failed
+# without a step
 jobs() {
   jq -n --arg f "$2" --arg l "$3" --arg m "$4" '
     def job($name; $is): {name: $name} + (if $is == "queued" then {status: "queued", conclusion: null, steps: []}
       elif $is == "unassigned" then {status: "completed", conclusion: "cancelled", steps: []}
+      elif $is == "broken" then {status: "completed", conclusion: "failure", steps: []}
       elif $is == "running" then {status: "in_progress", conclusion: null, steps: [{name: "Set up job", conclusion: "success"}]}
       else {status: "completed", conclusion: $is, steps: [{name: "Set up job", conclusion: $is}]} end);
     {jobs: [job("Formatting"; $f), job("Linux x86_64"; $l), job("macOS arm64"; $m)]}' > "$dir/jobs-$1"
@@ -67,6 +69,8 @@ commit push completed '"failure"' success success failure
 expect 'macOS failed' fails
 commit push completed '"failure"' success success timed_out
 expect 'macOS timed out' fails
+commit push completed '"failure"' success success broken
+expect 'macOS failed before its first step' fails
 commit push completed '"cancelled"' success success unassigned
 jq '.workflow_runs += [.workflow_runs[0] | .id = 2 | .event = "workflow_dispatch" | .conclusion = "failure"]' "$dir/runs" > "$dir/runs-both"
 mv "$dir/runs-both" "$dir/runs" && jobs 2 success success failure

@@ -29,7 +29,7 @@ macos_of() {
   api "runs/$1/jobs?per_page=100" | jq -r --arg m "$macos" '
     (.jobs | map(select(.name == $m))) as $mac | (.jobs - $mac) as $rest
     | if any($mac[]; (.steps | length > 0) and .conclusion != "success") then "tried"
-      elif ($mac | length > 0 and all(.[]; (.steps | length == 0) and (.conclusion | IN(null, "cancelled"))))
+      elif ($mac | length > 0 and all(.[]; .conclusion | IN(null, "cancelled")))
         and ($rest | length > 0 and all(.[]; .conclusion == "success")) then "untested"
       else "" end'
 }
