@@ -72,7 +72,7 @@ pub struct SuEvent {
     pub usage: SuUsage,
 }
 
-/// Bytes an object owns outside its heap, counted by the heap ([`crate::Heap::charge_external`]) until this is dropped. It holds no reference to the heap itself,
+/// Bytes an object owns outside its heap, counted by the heap ([`crate::Heap::charge_external`], [`crate::Heap::charge_held`]) until this is dropped. It holds no reference to the heap itself,
 /// only to its counter, so it can be dropped on any thread and outlive the heap.
 #[derive(Debug)]
 pub struct ExternalCharge {
@@ -85,13 +85,20 @@ impl ExternalCharge {
         self.bytes
     }
 
-    /// Take `other` into this charge, for memory that grew: both must be charged to the same heap.
+    /// Charge `bytes` more, for memory that grew where the heap is not at hand. They count in what the heap takes from now on, but not towards its next collection,
+    /// and its hooks see them the next time they look.
+    pub fn grow(&mut self, bytes: usize) {
+        self.counter.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes += bytes;
+    }
+
+    /// Take `other` into this charge, for memory that grew: both must be charged to the same heap, in the same way.
     ///
     /// # Panics
     ///
-    /// If `other` is charged to another heap.
+    /// If `other` is charged to another heap, or one is from [`crate::Heap::charge_external`] and the other from [`crate::Heap::charge_held`].
     pub fn merge(&mut self, mut other: Self) {
-        assert!(Arc::ptr_eq(&self.counter, &other.counter), "charges of two heaps cannot be merged");
+        assert!(Arc::ptr_eq(&self.counter, &other.counter), "charges of two heaps or two kinds cannot be merged");
         self.bytes += core::mem::take(&mut other.bytes);
     }
 
@@ -118,6 +125,8 @@ pub struct Footprint {
     large: AtomicUsize,
     /// Bytes charged outside the heap; shared with the charges, which give theirs back when dropped, on any thread
     external: Arc<AtomicUsize>,
+    /// As `external`, for what the host does not want among its buffers ([`crate::Heap::charge_held`])
+    held: Arc<AtomicUsize>,
 }
 
 impl Footprint {
@@ -141,18 +150,31 @@ impl Footprint {
         self.external.load(Ordering::Relaxed)
     }
 
-    pub fn charge(&self, bytes: usize) -> ExternalCharge {
-        self.external.fetch_add(bytes, Ordering::Relaxed);
-        ExternalCharge { counter: Arc::clone(&self.external), bytes }
+    /// Bytes charged outside the heap, both kinds.
+    pub fn outside(&self) -> usize {
+        self.external() + self.held.load(Ordering::Relaxed)
+    }
+
+    pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
+        Self::charge(&self.external, bytes)
+    }
+
+    pub fn charge_held(&self, bytes: usize) -> ExternalCharge {
+        Self::charge(&self.held, bytes)
+    }
+
+    fn charge(counter: &Arc<AtomicUsize>, bytes: usize) -> ExternalCharge {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        ExternalCharge { counter: Arc::clone(counter), bytes }
     }
 
     pub fn is_charged(&self, charge: &ExternalCharge) -> bool {
-        Arc::ptr_eq(&self.external, &charge.counter)
+        [&self.external, &self.held].iter().any(|c| Arc::ptr_eq(c, &charge.counter))
     }
 
     /// Bytes held, with `blocks` blocks.
     pub fn total(&self, blocks: usize) -> usize {
-        blocks * BLOCK + self.large.load(Ordering::Relaxed) + self.external()
+        blocks * BLOCK + self.large.load(Ordering::Relaxed) + self.outside()
     }
 
     /// Bytes of the objects in the heap.
@@ -162,7 +184,7 @@ impl Footprint {
 
     /// Bytes its objects take, in it and outside.
     pub fn effective(&self) -> usize {
-        self.objects() + self.external()
+        self.objects() + self.outside()
     }
 
     pub fn usage(&self, blocks: usize) -> SuUsage {

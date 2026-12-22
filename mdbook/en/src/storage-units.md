@@ -21,7 +21,7 @@ What goes into each:
 | Live objects, headers included | yes | yes |
 | Garbage not collected yet | yes | yes |
 | Large objects | yes | yes |
-| Bytes charged with `charge_external` | yes | yes |
+| Bytes charged with `charge_external` or `charge_held` | yes | yes |
 | Holes between objects, the rest of a block being filled | yes | no |
 | Empty blocks kept as spares for the next round | yes | no |
 | Objects in a cross-heap | no | no |
@@ -90,7 +90,7 @@ when it is set: set it again for more, or give it spare ones and turn them off.
 | --- | --- |
 | A `Tlab` took a block | the allocating thread |
 | A large object was made | the allocating thread |
-| Bytes were charged with `charge_external` | the charging thread |
+| Bytes were charged with `charge_external` or `charge_held` | the charging thread |
 | A sweep finished: at the end of `collect`, `collect_young`, `collect_group`, `shrink` and `sweep_concurrently` | the thread that called it |
 
 Three things follow:

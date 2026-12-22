@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use paragc::{ExternalCharge, Heap, ScopeGlobal, Trace, Tracer, brand};
+use paragc::{ExternalCharge, Heap, ScopeGlobal, SuEdge, SuMeasure, SuTrigger, Trace, Tracer, brand};
 
 const THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const MIB: usize = 1 << 20;
@@ -137,8 +137,87 @@ fn a_charge_grows_by_merging_and_shrinks_by_releasing() {
 }
 
 #[test]
-#[should_panic(expected = "charges of two heaps cannot be merged")]
+#[should_panic(expected = "charges of two heaps or two kinds cannot be merged")]
 fn charges_of_two_heaps_do_not_merge() {
     let other = Heap::new(THREADS, |mut heap| heap.scope(|s| s.charge_external(MIB)));
     Heap::new(THREADS, |mut heap| heap.scope(|s| s.charge_external(MIB).merge(other)));
+}
+
+/// An object with code outside the heap.
+fn code<'heap, 's>(s: &'s paragc::Scope<'heap, '_>, len: usize) -> paragc::ScopeLocal<'heap, 's, Buffer> {
+    s.alloc(Buffer { bytes: vec![0; len], charge: s.charge_held(len) })
+}
+
+#[test]
+fn held_bytes_count_in_what_the_heap_takes_but_not_among_the_buffers() {
+    Heap::new(THREADS, |mut heap| {
+        heap.collect();
+        let (used, effective) = (heap.used(), heap.effective());
+        let kept: ScopeGlobal<'_, '_, BufferB> = heap.scope(|s| {
+            _ = code(s, 3 * MIB);
+            _ = buffer(s, 2 * MIB);
+            s.global(code(s, 5 * MIB))
+        });
+        assert_eq!(heap.external(), 2 * MIB, "the buffer alone");
+        assert!(heap.used() >= used + 10 * MIB && heap.effective() >= effective + 10 * MIB, "all three: {} {}", heap.used(), heap.effective());
+        heap.collect();
+        assert_eq!(heap.external(), 0);
+        assert!((5 * MIB..6 * MIB).contains(&(heap.effective() - effective)), "the code that died is given back: {}", heap.effective() - effective);
+        drop(kept);
+        heap.collect();
+        assert!(heap.effective() <= effective, "and the rest: {} after {effective}", heap.effective());
+    });
+}
+
+#[test]
+fn held_and_external_bytes_reach_a_level_together() {
+    for (held, external, reached) in [(9, 0, true), (0, 9, true), (5, 4, true), (4, 3, false)] {
+        Heap::new(THREADS, |mut heap| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&calls);
+            let level = NonZeroUsize::new(8 * MIB / paragc::BYTES_PER_SU).unwrap();
+            heap.watch_su(0, SuTrigger { measure: SuMeasure::Effective, edge: SuEdge::Rising }, &[level], move |_| _ = seen.fetch_add(1, Ordering::Relaxed));
+            let _charges = [heap.charge_held(held * MIB), heap.charge_external(external * MIB)];
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(reached), "{held} MiB held, {external} MiB external");
+        });
+    }
+}
+
+#[test]
+fn held_bytes_make_a_collection_due_and_raise_the_threshold_when_they_survive() {
+    Heap::new(THREADS, |mut heap| {
+        for _ in 0..64 {
+            heap.scope(|s| _ = code(s, 4 * MIB));
+            heap.collect_if_needed();
+            assert!(heap.effective() <= 16 * MIB, "discarded code does not pile up: {}", heap.effective());
+        }
+        let kept: Vec<ScopeGlobal<'_, '_, BufferB>> = heap.scope(|s| (0..16).map(|_| s.global(code(s, 8 * MIB))).collect());
+        heap.collect();
+        assert!(heap.collect_threshold() >= 2 * 128 * MIB, "128 MiB of code is live too: {}", heap.collect_threshold());
+        drop(kept);
+    });
+}
+
+/// Memory made where the heap is not at hand, as on another thread.
+#[test]
+fn a_charge_grows_without_the_heap() {
+    Heap::new(THREADS, |heap| {
+        let base = heap.effective();
+        for held in [true, false] {
+            let (mut charge, external) = if held { (heap.charge_held(MIB), 0) } else { (heap.charge_external(MIB), 3 * MIB) };
+            std::thread::scope(|t| _ = t.spawn(|| charge.grow(2 * MIB)));
+            assert_eq!((charge.bytes(), heap.effective() - base, heap.external()), (3 * MIB, 3 * MIB, external));
+            assert!(heap.is_charged(&charge));
+            charge.release(MIB);
+            assert_eq!(heap.effective() - base, 2 * MIB);
+            drop(charge);
+            assert_eq!(heap.effective(), base);
+        }
+    });
+}
+
+#[test]
+#[should_panic(expected = "charges of two heaps or two kinds cannot be merged")]
+fn a_held_and_an_external_charge_do_not_merge() {
+    Heap::new(THREADS, |heap| heap.charge_held(MIB).merge(heap.charge_external(MIB)));
 }
