@@ -21,6 +21,7 @@ paragc 不拿锁，回收里也不拿。共享状态的变化全靠原子操作�
 | `sweep.rs` | 清扫与大对象 |
 | `handle.rs` | `ScopeLocal`、`Slot`、`WordSlot`、`ScopeGlobal`、`Weak`、`Far`、跨堆 Handle、`Signature`、`Shared` |
 | `shm.rs` | 跨堆地址区、窗口、堆号、进程死活（Linux） |
+| `snapshot.rs` | 哪些对象活着、为什么：`Heap::snapshot` |
 | `storageunit.rs` | 存储单元：堆的占用、`ExternalCharge`、盯用量的钩子表 |
 | `sync.rs` | 无锁构件与 futex 等待 |
 

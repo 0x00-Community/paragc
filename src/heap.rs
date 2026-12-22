@@ -52,6 +52,7 @@ use crate::mark::Marking;
 use crate::mark::{Marker, Member};
 #[cfg(crossheap)]
 use crate::shm::{Liveness, Process, REGION, Region, Registry, Space, WINDOW, WINDOWS};
+use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sink, Sweeper};
 #[cfg(crossheap)]
@@ -1091,6 +1092,22 @@ impl<'heap> Heap<'heap> {
         *self.shrinking.get_mut() = false;
     }
 
+    /// Collect, then list what is alive: every object, what it holds and what the roots are, to see where memory went and why it stays. Nothing else runs in the heap
+    /// meanwhile, and a round of concurrent marking under way is finished first. Objects in a cross-heap are left out.
+    pub fn snapshot(&mut self) -> Snapshot {
+        // Garbage made during a concurrent round outlives it, and would count without being listed
+        if *self.marking.get_mut() != 0 {
+            self.finish_marking();
+        }
+        self.collect();
+        // SAFETY: &mut self ⇒ no mutators
+        let roots = unsafe { self.roots.settle() };
+        #[cfg(crossheap)]
+        let roots = roots.into_iter().chain(self.pinned_targets());
+        // SAFETY: the roots of this heap, held exclusively, right after a collection
+        unsafe { Snapshot::take(roots) }
+    }
+
     /// Finish marking: if concurrent marking is in progress, drain the grey objects gathered by the write barrier to complete it; otherwise mark in parallel from every [`crate::ScopeGlobal`];
     /// then hand every block to the sweeper and return — sweeping then proceeds concurrently with mutators (mutators sweep along when they need blocks,
     /// or some thread calls [`Heap::sweep_concurrently`]). The pause is only the end of marking.
@@ -1726,6 +1743,11 @@ impl<'heap> Scope<'heap, '_> {
     /// [`Heap::collect_if_needed`] from inside the scope.
     pub fn collect_if_needed(&mut self) -> bool {
         self.collecting(Heap::collect_if_needed)
+    }
+
+    /// [`Heap::snapshot`] from inside the scope.
+    pub fn snapshot(&mut self) -> Snapshot {
+        self.collecting(Heap::snapshot)
     }
 
     /// [`Heap::shrink`] from inside the scope.

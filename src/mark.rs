@@ -185,6 +185,14 @@ struct Pending {
 // SAFETY: handed between collector threads of one pause; the table and key stay valid until the pause ends (see Ephemerons)
 unsafe impl Send for Pending {}
 
+/// What a trace for a snapshot ([`crate::Heap::snapshot`]) notes of one object.
+#[derive(Default)]
+pub struct Listing {
+    pub type_name: &'static str,
+    /// Headers of the objects it holds, one for each edge
+    pub holds: Vec<*const Header>,
+}
+
 /// A marking worker: marks objects and the lines they span, and pushes objects that need tracing onto its own work queue;
 /// during evacuation it also moves objects out of candidate blocks and rewrites edges to the new address.
 pub struct Tracer<'t> {
@@ -196,6 +204,8 @@ pub struct Tracer<'t> {
     count: Option<bool>,
     /// Release mode (objects whose count dropped to 0): the target of each edge is handed over for a decrement, no marking
     decs: Option<&'t mut Vec<usize>>,
+    /// Snapshot mode: the target of each edge is noted, and nothing in the heap changes
+    listing: Option<&'t mut Listing>,
     /// Only this thread changes counts (single-threaded marking): increment with plain reads and writes
     exclusive: bool,
     /// Count logging during concurrent marking: slots rewritten by a mutator between the read and the update of a recount are logged again here (see [`Tracer::slot`])
@@ -371,6 +381,10 @@ impl Tracer<'_> {
         if self.decs.is_some() {
             return Key::Pending;
         }
+        // A table holds its values, not its keys
+        if self.listing.is_some() {
+            return Key::Alive(None);
+        }
         let Some(data) = data else { return Key::Alive(None) };
         let header = Header::of(data.as_ptr());
         #[cfg(crossheap)]
@@ -466,6 +480,9 @@ pub trait TracerInternal<'t> {
     fn releasing(work: &'t Worker<usize>, decs: &'t mut Vec<usize>) -> Self;
 
     /// Concurrent marking: the count logging queue (see [`Tracer::log`]).
+    fn listing(work: &'t Worker<usize>, listing: &'t mut Listing) -> Self;
+    /// Note the type of the object being visited, in snapshot mode.
+    fn is_a<T>(&mut self);
     fn logging(self, log: Option<&'t Injector<usize>>) -> Self;
 
     /// Group collection: the queue that receives Far targets.
@@ -524,6 +541,7 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             copier,
             count: None,
             decs: None,
+            listing: None,
             exclusive: false,
             log: None,
             group: None,
@@ -557,6 +575,18 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
         let mut t = Self::new(work, 0, None);
         t.decs = Some(decs);
         t
+    }
+
+    fn listing(work: &'t Worker<usize>, listing: &'t mut Listing) -> Self {
+        let mut t = Self::new(work, 0, None);
+        t.listing = Some(listing);
+        t
+    }
+
+    fn is_a<T>(&mut self) {
+        if let Some(listing) = self.listing.as_deref_mut() {
+            listing.type_name = core::any::type_name::<T>();
+        }
     }
 
     fn logging(mut self, log: Option<&'t Injector<usize>>) -> Self {
@@ -598,7 +628,11 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             }
             return;
         }
-        if self.count.is_some() {
+        if self.listing.is_some() {
+            if let Some(h) = raw.current() {
+                self.visit(h, no_edges);
+            }
+        } else if self.count.is_some() {
             let (cur, _) = raw.recount();
             // Concurrent marking: between reading the current value and updating "last counted" a mutator may rewrite the slot; if the slot was not counted yet (a young object's slot),
             // it would not log ⇒ nobody would ever count the new value. If the value changed, log it on its behalf and settle "new +1, counted −1" at the end (logging twice is harmless)
@@ -688,6 +722,10 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     fn visit(&mut self, header: *const Header, no_edges: bool) {
         #[cfg(crossheap)]
         if self.crossed(header) {
+            return;
+        }
+        if let Some(listing) = self.listing.as_deref_mut() {
+            listing.holds.push(header);
             return;
         }
         // SAFETY: header comes from this heap's ScopeLocal / roots, the object is alive

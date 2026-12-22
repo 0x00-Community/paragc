@@ -7,6 +7,7 @@ mod layout;
 mod mark;
 #[cfg(crossheap)]
 mod shm;
+mod snapshot;
 mod storageunit;
 mod sweep;
 mod sync;
@@ -22,4 +23,5 @@ pub use mark::{Ephemerons, Trace, Tracer, WeakEdge};
 pub use paragc_macros::{Shared, Trace};
 #[cfg(crossheap)]
 pub use shm::CrossHeapSpace;
+pub use snapshot::{Snapshot, SnapshotObject};
 pub use storageunit::{BYTES_PER_SU, ExternalCharge, SuEdge, SuEvent, SuMeasure, SuTrigger, SuUsage};
