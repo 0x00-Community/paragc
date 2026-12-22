@@ -291,6 +291,7 @@ fn heaps_that_hold_each_other_are_collected_in_turn() {
 /// not told again from inside, ends, and loses nothing.
 #[test]
 fn a_hook_that_uses_its_heap_all_the_same() {
+    const LINKS: usize = if cfg!(miri) { 2_000 } else { 200_000 };
     ends(|threads| {
         let (home, told) = (Arc::new(AtomicPtr::<Heap<'static>>::default()), Arc::new(AtomicUsize::new(0)));
         // SAFETY: only this heap's references are used with it
@@ -313,10 +314,10 @@ fn a_hook_that_uses_its_heap_all_the_same() {
         heap.watch_su(0, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, &[1, 8, 64].map(|su| NonZeroUsize::new(su).unwrap()), move |_| again());
         heap.set_collect_threshold(NonZeroUsize::new(1 << 20));
         home.store((&raw const heap).cast_mut(), Ordering::Release);
-        let kept = heap.scope_shared(|s| list(s, 200_000, None));
+        let kept = heap.scope_shared(|s| list(s, LINKS, None));
         home.store(std::ptr::null_mut(), Ordering::Release);
         heap.collect();
-        heap.scope(|s| assert_eq!(length(s, &kept), 200_000));
-        assert!(told.load(Ordering::Relaxed) >= 3);
+        heap.scope(|s| assert_eq!(length(s, &kept), LINKS));
+        assert!(told.load(Ordering::Relaxed) >= if cfg!(miri) { 1 } else { 3 });
     });
 }

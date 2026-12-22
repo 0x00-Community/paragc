@@ -294,7 +294,8 @@ fn chains_need_one_pass_per_link() {
 #[test]
 fn chains_under_evacuation() {
     const N: usize = if cfg!(miri) { 20 } else { 300 };
-    const GARBAGE: usize = if cfg!(miri) { 4 } else { 60 };
+    // Enough for the few sparse blocks it takes to evacuate at all
+    const GARBAGE: usize = if cfg!(miri) { 100 } else { 60 };
     let mut world = World::new(2 * N + 1 + N * GARBAGE);
     let mut heap = unsafe { Heap::new_unchecked(THREADS) };
     let (table, first, _) = chain(&heap, &mut world, N, GARBAGE);
