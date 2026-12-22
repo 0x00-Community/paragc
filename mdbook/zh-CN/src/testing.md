@@ -56,7 +56,3 @@ MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks -Zmiri-tree-borrows"
 - 要 `-Zmiri-ignore-leaks`，因为 crossbeam-epoch 的全局回收器退出时还拿着延迟释放的垃圾。
 - 4 个回收线程时 Stacked Borrows 会在 crossbeam-epoch 内部报违规，所以 Miri 下测试用 2 个。少数并发测试在 Stacked Borrows
   下仍会碰到它，在 Tree Borrows 下干净。
-
-## 已知不稳定的测试
-
-`gc::background_release_while_mutating` 在 release 构建下可能失败，debug 下通过。这个问题在 0.6.0 之前就有。

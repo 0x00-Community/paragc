@@ -1062,7 +1062,8 @@ fn background_release_while_mutating() {
     moves.round(&heap, &board, 0, Heap::sweep_concurrently);
     assert!(moves.ledger.dropped.load(Ordering::Relaxed) - before >= CHAIN, "the background did not finish releasing the discarded chain");
     moves.check(&heap, &board, 0);
-    // The next pause recomputes lines; allocating as many nodes again reuses the freed lines (the block count barely grows)
+    // The next pause recomputes lines; allocating as many nodes again reuses the freed lines (the block count barely grows). Looked at before the collection that
+    // follows, which takes blocks to move the survivors to
     heap.collect_young();
     let blocks_after_release = heap.stats().blocks;
     heap.scope_shared(|m| {
@@ -1071,9 +1072,9 @@ fn background_release_while_mutating() {
             Moves::push(m, cell, m.alloc(Link { next: Slot::default(), tag: moves.ledger.tag() }));
         }
     });
-    heap.collect_young();
-    let slack = 16;
+    let slack = 4;
     assert!(heap.stats().blocks <= blocks_after_release + slack, "released lines were not reused: {} ⇒ {}", blocks_after_release, heap.stats().blocks);
+    heap.collect_young();
     drop(spare);
     heap.collect();
     moves.discarded.fetch_add(CHAIN, Ordering::Relaxed);

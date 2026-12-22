@@ -57,8 +57,3 @@ MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks -Zmiri-tree-borrows"
 - `-Zmiri-ignore-leaks` is needed because crossbeam-epoch's global collector still holds deferred garbage at exit.
 - At 4 collector threads Stacked Borrows reports a violation inside crossbeam-epoch itself, so tests use 2 under Miri.
   A few concurrent tests still hit it under Stacked Borrows and are clean under Tree Borrows.
-
-## Known flaky test
-
-`gc::background_release_while_mutating` can fail in release builds; it passes in debug builds. The failure predates
-0.6.0.
