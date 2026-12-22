@@ -38,7 +38,7 @@ use crossbeam_utils::{Backoff, CachePadded};
 use crate::Handle;
 #[cfg(crossheap)]
 use crate::handle::{CrossHeapBrand, CrossHeapGlobal, CrossHeapGlobalInternal, CrossHeapLocal, CrossHeapLocalInternal, EdgeMap, STAMP_MASK, Shared, Signature, WeakWord};
-use crate::handle::{HandleInternal, Invariant, NO_HOLDER, RawSlot, RootTable, ScopeLocalInternal, Tag};
+use crate::handle::{HandleInternal, Invariant, LOGGED, NO_HOLDER, REMEMBERED, RawSlot, RootTable, ScopeLocalInternal, Tag};
 use crate::layout::Core;
 #[cfg(crossheap)]
 use crate::layout::State;
@@ -915,7 +915,7 @@ impl<'heap> Heap<'heap> {
         // Stay inside the cross-heap's door while promoting (like the other threads of this process and the mutators of other processes)
         #[cfg(crossheap)]
         let _inside = cross.as_deref().map(Gate::enter);
-        let remembered = Self::drain(&self.remembered);
+        let remembered = self.take_remembered();
         #[cfg(crossheap)]
         self.promotion_pending.store(false, Ordering::Release);
         #[cfg(crossheap)]
@@ -1191,7 +1191,7 @@ impl<'heap> Heap<'heap> {
     /// a stop-the-world one flips the count parity here (slots logged before marking: if their object is alive it is scanned and switched to the current value; if dead, nothing to do).
     fn begin_full(&mut self, concurrent: bool) {
         drop(Self::drain(&self.dirty));
-        let remembered = Self::drain(&self.remembered);
+        let remembered = self.take_remembered();
         // Remembered slots of cross-heap objects still pointing at private objects: the full marking does not scan cross-heap objects, so they must be pinned
         #[cfg(crossheap)]
         self.pins.extend(remembered.into_iter().filter(|&addr| Region::holds_fixed(addr)));
@@ -1204,6 +1204,21 @@ impl<'heap> Heap<'heap> {
             *parity = !*parity;
         }
         self.rc_roots.clear();
+    }
+
+    /// Take the remembered set; its slots are recorded again when written after this.
+    fn take_remembered(&mut self) -> Vec<usize> {
+        let remembered = Self::drain(&self.remembered);
+        for &addr in &remembered {
+            // Slots in cross-heap objects do not carry the flag
+            #[cfg(crossheap)]
+            if Region::holds_fixed(addr) {
+                continue;
+            }
+            // SAFETY: the slot lives in the object written to; that object was reachable when written and is not freed before this collection (see Scope::written)
+            unsafe { &*core::ptr::with_exposed_provenance::<RawSlot>(addr) }.forget();
+        }
+        remembered
     }
 
     /// Take every available block out (after a full collection the sweeper reclassifies them and puts them back).
@@ -1972,19 +1987,19 @@ impl<'heap> ScopeInternal<'heap> for Scope<'heap, '_> {
             }
             return;
         }
-        if let Some(epoch) = self.marking.get() {
-            if let Some(old) = old {
-                self.heap().remember(old, epoch.get());
-            }
-        } else if !slot.is_young()
-            && let Some(new) = new
-            // SAFETY: new is the live object just written into the slot
-            && !unsafe { &*new }.is_marked(self.heap().epoch)
+        let marking = self.marking.get();
+        if let Some(epoch) = marking
+            && let Some(old) = old
         {
-            self.heap().remembered.push(addr);
+            self.heap().remember(old, epoch.get());
         }
         // Reference count logging: both normally and during concurrent marking (slots rewritten during marking are settled at the end)
-        if slot.log() {
+        // SAFETY: new is the live object just written into the slot
+        let lists = slot.note(|| marking.is_none() && new.is_some_and(|new| !unsafe { &*new }.is_marked(self.heap().epoch)));
+        if lists & REMEMBERED != 0 {
+            self.heap().remembered.push(addr);
+        }
+        if lists & LOGGED != 0 {
             self.heap().rc_log.push(addr);
         }
     }

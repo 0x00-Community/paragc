@@ -163,10 +163,12 @@ pub struct Slot<'heap, 'scope, T> {
 /// [`Slot::counted`]: this slot is not reference counted and its object is still young (the write barrier need not record it)
 pub const UNCOUNTED: usize = usize::MAX;
 /// [`Slot::counted`]: this slot is not reference counted, but its object has been traced by a collection (it is old, so writing a young value must be recorded).
-/// Every larger value also means uncounted (the lowest bit is [`LOGGED`], so it takes two values)
-pub const PROMOTED: usize = usize::MAX - 1;
-/// Lowest bit of [`Slot::counted`]: logged this round (addresses are granule aligned, so the lowest bit is free)
+/// Every larger value also means uncounted ([`REMEMBERED`] may be set in it)
+pub const PROMOTED: usize = !(LOGGED | REMEMBERED);
+/// Lowest bit of [`Slot::counted`]: logged this round (addresses are granule aligned, so the low bits are free)
 pub const LOGGED: usize = 1;
+/// Second bit of [`Slot::counted`]: in the remembered set. Whoever takes the set clears it ([`RawSlot::forget`]): a slot left with it would not be recorded again, and what is written into it lost
+pub const REMEMBERED: usize = 1 << 1;
 
 /// A slot holds a "word": a word whose top 13 bits are all 1 (`>= WORD_POINTER_MIN`) is a GC pointer whose low 48 bits are the object data's address (user-space addresses fit);
 /// 0 is empty; every other word is not a pointer and is interpreted by the user (numbers, booleans…: NaN-boxed values can go into a [`WordSlot`] as they are).
@@ -230,18 +232,35 @@ impl RawSlot {
     }
 
     fn from_counted(c: usize) -> Option<*const Header> {
-        (!Self::uncounted(c) && c & !LOGGED != 0).then(|| Header::of(core::ptr::with_exposed_provenance::<u8>(c & !LOGGED)))
+        let addr = c & !(LOGGED | REMEMBERED);
+        (!Self::uncounted(c) && addr != 0).then(|| Header::of(core::ptr::with_exposed_provenance::<u8>(addr)))
     }
 
-    /// Written for the first time this round: set the logged flag and return true (the caller hands the slot address to the collector). Uncounted slots return false.
-    pub fn log(&self) -> bool {
-        let c = self.counted.load(Ordering::Relaxed);
-        !Self::uncounted(c) && c & LOGGED == 0 && self.counted.compare_exchange(c, c | LOGGED, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    /// Written: which lists the caller has to put the slot on, as [`LOGGED`] and [`REMEMBERED`], each once per round however often it is written. Counted slots are logged;
+    /// a slot of an old object is remembered when a young object was written into it (`young`, asked only when that matters). A young object's slots go on neither: the young collection reaches them from the object.
+    #[inline]
+    pub fn note(&self, young: impl Fn() -> bool) -> usize {
+        let mut c = self.counted.load(Ordering::Relaxed);
+        loop {
+            if c == UNCOUNTED {
+                return 0;
+            }
+            let log = if Self::uncounted(c) { 0 } else { LOGGED & !c };
+            let remember = if c & REMEMBERED == 0 && young() { REMEMBERED } else { 0 };
+            let new = log | remember;
+            if new == 0 {
+                return 0;
+            }
+            match self.counted.compare_exchange_weak(c, c | new, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return new,
+                Err(now) => c = now,
+            }
+        }
     }
 
-    /// The object holding it is still young (not traced by any collection since it was allocated): writing a young value need not go into the remembered set, the young collection reaches it from the object itself.
-    pub fn is_young(&self) -> bool {
-        self.counted.load(Ordering::Relaxed) == UNCOUNTED
+    /// Taken off the remembered set; only during a pause (no mutators).
+    pub fn forget(&self) {
+        self.counted.fetch_and(!REMEMBERED, Ordering::Relaxed);
     }
 
     /// A collection traced the object holding it (while uncounted): from now on it is an old object and the write barrier must record it.
