@@ -2,10 +2,10 @@ name: ci
 
 # Lib-class CI (the same file in every library repository; only the values under `env` and the branch lists under
 # `on` differ). A push to the line's branch or a feature branch, and a pull request to the line, get: formatting;
-# then, on Linux x86_64 (.248, self-hosted) and macOS arm64 (the self-hosted Mac, or GitHub's macOS runner while the
-# Mac is offline), Clippy with warnings as errors, the unit tests through nextest (on .248 inside a bwrap sandbox),
-# the repository's extra suite if it has one, and its JS typecheck and tests if it has JS. The toolchain is the one
-# rust-toolchain.toml names. No product build, no release.
+# then, on Linux x86_64 (.248, self-hosted) and macOS arm64 (GitHub's runner), Clippy with warnings as errors, the unit
+# tests through nextest (on .248 inside a bwrap sandbox), the repository's extra suite if it has one, and its JS
+# typecheck and tests if it has JS. The toolchain is the one rust-toolchain.toml names. No product build, no release.
+# Where macOS passed, an artifact names the tree it tested; a release looks for it (.github/ci/ci-green.sh).
 on:
   push:
     branches: [main, 'claude/**']
@@ -28,10 +28,6 @@ defaults:
 
 env:
   # values: what differs between repositories
-  X86_RUNNER: '["self-hosted","Linux","X64","dopame-linux-x64"]'
-  # GitHub's runner while the self-hosted Mac is offline: '["self-hosted","macOS","ARM64","dopame-mac-arm64"]'
-  ARM_RUNNER: '"macos-15"'
-  ARM_RUNNER_NAME: dopame-mac-arm64-paragc
   # Linux build libraries for a GitHub-hosted runner (.248 has them)
   APT_PACKAGES: ''
   CLIPPY_ARGS: --workspace --all-targets --all-features
@@ -40,42 +36,23 @@ env:
   BUN_DIR: ''
   BUN_VERSION: ''
   # the same everywhere
-  ARM_FALLBACK: '"macos-15"'
   NEXTEST_VERSION: '0.9.152'
   CARGO_TERM_COLOR: always
 
 jobs:
-  runners:
-    name: Choose the runners
+  gate:
+    name: The release's CI check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      x86: ${{ steps.choose.outputs.x86 }}
-      arm: ${{ steps.choose.outputs.arm }}
     steps:
-      - id: choose
-        env:
-          # a fine-grained token that can only read this repository's administration (runner status); GITHUB_TOKEN
-          # cannot see self-hosted runners
-          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
-        run: |
-          # .248 runs the x86 jobs. The Mac runs the ARM job unless it is known to be offline; then GitHub's does
-          arm=$ARM_RUNNER
-          if [[ -z $GH_TOKEN ]]; then
-            echo "::notice::no RUNNER_STATUS_TOKEN; the Mac runs the ARM job"
-          elif ! online=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
-              --jq '[.runners[] | select(.status == "online") | .name] | join(" ")'); then
-            echo "::warning::cannot read the runner status; the Mac runs the ARM job"
-          elif [[ " $online " != *" $ARM_RUNNER_NAME "* ]]; then
-            echo "::notice::$ARM_RUNNER_NAME is offline; GitHub's macOS runner runs the ARM job"
-            arm=$ARM_FALLBACK
-          fi
-          printf 'x86=%s\narm=%s\n' "$X86_RUNNER" "$arm" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/ci-green.test.sh
 
   fmt:
     name: Formatting
-    needs: runners
-    runs-on: ${{ fromJSON(needs.runners.outputs.x86) }}
+    runs-on: [self-hosted, Linux, X64, dopame-linux-x64]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,16 +65,15 @@ jobs:
 
   test:
     name: ${{ matrix.name }}
-    needs: runners
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Linux x86_64
-            arch: x86
+            runner: [self-hosted, Linux, X64, dopame-linux-x64]
           - name: macOS arm64
-            arch: arm
-    runs-on: ${{ fromJSON(matrix.arch == 'x86' && needs.runners.outputs.x86 || needs.runners.outputs.arm) }}
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -201,3 +177,16 @@ jobs:
         if: ${{ !cancelled() && env.BUN_DIR != '' }}
         working-directory: ${{ env.BUN_DIR }}
         run: bun test
+      - name: Name the tree macOS passed on
+        id: tree
+        if: runner.os == 'macOS'
+        run: |
+          # of the commit checked out, which for a pull request is the merge
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/tested-commit"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: macos-passed-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/tested-commit
+          overwrite: true
