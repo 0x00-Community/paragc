@@ -433,7 +433,8 @@ struct Shell {
     dead: Arc<AtomicUsize>,
 }
 
-const DUD: usize = 7;
+/// One in this many panics. Few, as each writes a message and that takes milliseconds on a slow machine, but still some in most blocks.
+const DUD: usize = if cfg!(miri) { 7 } else { 997 };
 
 impl Drop for Shell {
     fn drop(&mut self) {
