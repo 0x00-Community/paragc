@@ -102,7 +102,7 @@ impl<T> ScopeLocalInternal for ScopeLocal<'_, '_, T> {
     }
 }
 
-impl<'scope, T> ScopeLocal<'_, 'scope, T> {
+impl<'heap, 'scope, T> ScopeLocal<'heap, 'scope, T> {
     pub fn as_ptr(self) -> *const T {
         self.ptr.as_ptr()
     }
@@ -119,6 +119,31 @@ impl<'scope, T> ScopeLocal<'_, 'scope, T> {
     pub unsafe fn from_raw(ptr: *const T) -> Self {
         // SAFETY: see above; the data pointer is non-null
         unsafe { Self::from_data(ptr.cast_mut()) }
+    }
+
+    /// The same object as a `U`, for example the header that objects of several types start with. That `U` has no edges when `T` has some does not compile: a collection
+    /// that comes along a slot of type `U` would not look for them. Write `U`'s [`crate::Trace`] by hand then, and leave its `NO_EDGES` false.
+    ///
+    /// # Safety
+    /// The object's data must be valid as a `U`.
+    ///
+    /// ```compile_fail
+    /// #[derive(paragc::Trace)]
+    /// struct Tag(u8);
+    ///
+    /// fn tag<'heap, 'scope>(o: paragc::ScopeLocal<'heap, 'scope, paragc::Slot<'heap, 'scope, u8>>) -> paragc::ScopeLocal<'heap, 'scope, Tag> {
+    ///     unsafe { o.cast() }
+    /// }
+    ///
+    /// paragc::Heap::new(core::num::NonZeroUsize::MIN, |mut heap| heap.scope(|s| _ = tag(s.alloc(paragc::Slot::default()))));
+    /// ```
+    pub unsafe fn cast<U: crate::Trace>(self) -> ScopeLocal<'heap, 'scope, U>
+    where
+        T: crate::Trace,
+    {
+        const { assert!(T::NO_EDGES || !U::NO_EDGES, "a type with NO_EDGES cannot stand for one that has edges") };
+        // SAFETY: the same object, which the caller says is a `U`
+        unsafe { ScopeLocal::from_raw(self.as_ptr().cast()) }
     }
 
     /// A reference valid for all of `'scope`.
