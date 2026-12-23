@@ -202,6 +202,10 @@ impl Header {
         if t.asking() {
             return;
         }
+        #[cfg(debug_assertions)]
+        if t.asks_leaf::<T>() {
+            return;
+        }
         t.is_a::<T>();
         if t.relocating() {
             // SAFETY: see above

@@ -195,6 +195,18 @@ pub struct Listing {
     pub holds: Vec<*const Header>,
 }
 
+/// What a visit asks about an object's type instead of visiting its data.
+#[cfg(any(crossheap, debug_assertions))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    /// Is it shareable: shareable types answer with their type number in the cross-heap (see [`Header::new_shared`])
+    #[cfg(crossheap)]
+    Shareable,
+    /// Has it no edges, as the slot that led to it says ([`Tracer::asks_leaf`])
+    #[cfg(debug_assertions)]
+    Leaf,
+}
+
 /// A marking worker: marks objects and the lines they span, and pushes objects that need tracing onto its own work queue;
 /// during evacuation it also moves objects out of candidate blocks and rewrites edges to the new address.
 pub struct Tracer<'t> {
@@ -217,9 +229,9 @@ pub struct Tracer<'t> {
     /// Young collections promote shareable young objects into the cross-heap (private heaps with a cross-heap attached)
     #[cfg(crossheap)]
     promoter: Option<&'t Promoter<'t>>,
-    /// Asking whether an object's type is shareable: shareable types answer with their type number in the cross-heap (see [`Header::new_shared`])
-    #[cfg(crossheap)]
-    asking: bool,
+    /// Not visiting the object's data, only asking about its type
+    #[cfg(any(crossheap, debug_assertions))]
+    asking: Option<Question>,
     /// The answer received
     #[cfg(crossheap)]
     answer: Option<u32>,
@@ -303,7 +315,7 @@ impl Tracer<'_> {
     /// The collector is asking whether the type is shareable (types from [`Header::new_shared`] answer, others do not).
     #[cfg(crossheap)]
     pub fn asking(&self) -> bool {
-        self.asking
+        self.asking == Some(Question::Shareable)
     }
 
     /// Answer: the type is `T` (shareable).
@@ -428,10 +440,10 @@ impl Tracer<'_> {
 
     /// The object's type number in the cross-heap when its type is shareable.
     fn shareable(&mut self, header: *const Header) -> Option<u32> {
-        self.asking = true;
+        self.asking = Some(Question::Shareable);
         // SAFETY: header is a live object; visit does not touch the data when asked for the type
         unsafe { Header::visit(header, self) };
-        self.asking = false;
+        self.asking = None;
         self.answer.take()
     }
 
@@ -536,6 +548,30 @@ impl Tracer<'_> {
     }
 }
 
+impl Tracer<'_> {
+    /// `header` is not going to be visited, since the slot that led here is of a type with `NO_EDGES`: with debug assertions, checks that it is true of the object's own type too.
+    #[cfg_attr(not(debug_assertions), expect(clippy::unused_self, reason = "checks nothing without debug assertions"))]
+    fn expect_leaf(&mut self, header: *const Header) {
+        #[cfg(debug_assertions)]
+        {
+            self.asking = Some(Question::Leaf);
+            // SAFETY: the object is alive, and its data is not touched when only its type is asked about
+            unsafe { Header::visit(header, self) };
+            self.asking = None;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = header;
+    }
+
+    /// Whether the visit is only to check that the object, a `T`, has no edges.
+    #[cfg(debug_assertions)]
+    pub(crate) fn asks_leaf<T: Trace>(&self) -> bool {
+        let leaf = self.asking == Some(Question::Leaf);
+        assert!(!leaf || T::NO_EDGES, "a slot of a type with NO_EDGES leads to a {}, which has edges: they would be missed (the slot's type needs a Trace impl that leaves NO_EDGES false)", core::any::type_name::<T>());
+        leaf
+    }
+}
+
 impl<'t> TracerInternal<'t> for Tracer<'t> {
     fn new(work: &'t Worker<usize>, epoch: u32, copier: Option<&'t mut Copier>) -> Self {
         Self {
@@ -550,8 +586,8 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             group: None,
             #[cfg(crossheap)]
             promoter: None,
-            #[cfg(crossheap)]
-            asking: false,
+            #[cfg(any(crossheap, debug_assertions))]
+            asking: None,
             #[cfg(crossheap)]
             answer: None,
             #[cfg(crossheap)]
@@ -711,7 +747,9 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
                     let to = unsafe { copier.copy(header) };
                     // SAFETY: as above
                     unsafe { Header::forward(header, to) };
-                    if !no_edges {
+                    if no_edges {
+                        self.expect_leaf(to);
+                    } else {
                         self.work.push(to.expose_provenance());
                     }
                     to
@@ -739,7 +777,9 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
         if !h.is_large() {
             Block::containing(header.cast()).mark_lines(header.cast(), h.bytes(), self.epoch);
         }
-        if !no_edges {
+        if no_edges {
+            self.expect_leaf(header);
+        } else {
             self.work.push(header.expose_provenance());
         }
     }
