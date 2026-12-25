@@ -3,7 +3,7 @@
 This book explains how [paragc](https://github.com/0x00-Community/paragc) works, from the first `alloc` to a heap shared
 by several processes. It is written for two kinds of readers:
 
-- **Users** who embed paragc in a Rust program (a language runtime such as [j8](https://j8.app238.com), a database, a
+- **Users** who embed paragc in a Rust program (a language runtime such as [j8](https://j8.0x00.community), a database, a
   graph library) and want to know what each API promises and what it costs.
 - **Contributors** who want to change the collector and need the invariants that hold it together.
 

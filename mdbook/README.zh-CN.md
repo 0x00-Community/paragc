@@ -3,7 +3,7 @@
 [English](README.md) · **简体中文**
 
 [paragc](https://github.com/0x00-Community/paragc) 的完整讲解，用 [mdBook](https://rust-lang.github.io/mdBook/) 构建，作为
-Cloudflare Worker（静态资源）部署在 <https://paragc.app238.com>。
+Cloudflare Worker（静态资源）部署在 <https://paragc.0x00.community>。
 
 | 路径 | |
 |---|---|

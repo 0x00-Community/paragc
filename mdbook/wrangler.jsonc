@@ -1,6 +1,7 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "paragc-mdbook",
+	"account_id": "d312beb1fd9f9902bb0d9c1394eeecbb",
 	"compatibility_date": "2026-11-19",
 	"assets": {
 		// mdbook build writes the book here (book.toml: build-dir); 404.html is mdbook's own not-found page
@@ -8,7 +9,7 @@
 		"not_found_handling": "404-page"
 	},
 	"routes": [
-		{ "pattern": "paragc.app238.com", "custom_domain": true }
+		{ "pattern": "paragc.0x00.community", "custom_domain": true }
 	],
 	"observability": {
 		"enabled": false
