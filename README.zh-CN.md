@@ -15,7 +15,7 @@
 [![Mark](https://img.shields.io/badge/mark-parallel%20%C2%B7%20work%20stealing-262D3A?style=flat-square)](#-怎么做的)
 [![std](https://img.shields.io/badge/std-required-283272?style=flat-square)](#-规则)
 
-[🇺🇸 English](README.md) · **🇨🇳 简体中文** · [📖 paragc 之书](https://paragc.app238.com/zh-CN/)
+[🇺🇸 English](README.md) · **🇨🇳 简体中文** · [📖 paragc 之书](https://paragc.0x00.community/zh-CN/)
 
 </div>
 
@@ -169,7 +169,7 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
 - 堆不会拒绝分配，也不会自己回收：到了阈值怎么办由宿主决定。
 - cross-heap 里的对象不计入。
 
-书里有[专门一章](https://paragc.app238.com/zh-CN/storage-units.html)：到底算了什么、每种触发什么时候再次调用、怎样从 `set_limit` 迁移（它已由存储单元顶替）。
+书里有[专门一章](https://paragc.0x00.community/zh-CN/storage-units.html)：到底算了什么、每种触发什么时候再次调用、怎样从 `set_limit` 迁移（它已由存储单元顶替）。
 
 ## 🧠 怎么做的
 

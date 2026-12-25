@@ -3,7 +3,7 @@
 **English** · [简体中文](README.zh-CN.md)
 
 The complete guide to [paragc](https://github.com/0x00-Community/paragc), built with [mdBook](https://rust-lang.github.io/mdBook/)
-and served as a Cloudflare Worker (static assets) at <https://paragc.app238.com>.
+and served as a Cloudflare Worker (static assets) at <https://paragc.0x00.community>.
 
 | Path | |
 |---|---|

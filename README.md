@@ -15,7 +15,7 @@
 [![Mark](https://img.shields.io/badge/mark-parallel%20%C2%B7%20work%20stealing-262D3A?style=flat-square)](#-how-it-works)
 [![std](https://img.shields.io/badge/std-required-283272?style=flat-square)](#-rules)
 
-**🇺🇸 English** · [🇨🇳 简体中文](README.zh-CN.md) · [📖 The paragc book](https://paragc.app238.com)
+**🇺🇸 English** · [🇨🇳 简体中文](README.zh-CN.md) · [📖 The paragc book](https://paragc.0x00.community)
 
 </div>
 
@@ -171,7 +171,7 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
 - Nothing is refused and nothing collected on its own: what a level means is the host's decision.
 - Objects in a cross-heap are not counted.
 
-The book has [a chapter on it](https://paragc.app238.com/storage-units.html): what exactly counts, when each trigger is called again, and
+The book has [a chapter on it](https://paragc.0x00.community/storage-units.html): what exactly counts, when each trigger is called again, and
 how to move from `set_limit`, which storage units replace.
 
 ## 🧠 How it works
