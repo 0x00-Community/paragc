@@ -12,10 +12,6 @@ paragc 和 j8 放进内存的每个字，必要处按比例画出。宽度和位
 
 <div class="dg"><div class="dg-cap"><code>info</code> · u32</div><div class="bf"><div class="k7" style="--w:3"><b>L</b><small>大对象</small><i>31</i></div><div class="k3" style="--w:3"><b>P</b><small>计数奇偶</small><i>30</i></div><div class="k4" style="--w:6"><b>RC</b><small>引用计数 · 到 63 粘住</small><i>29 … 24</i></div><div class="k2" style="--w:20"><b>granules</b><small>粒数 · × 8 B，含头</small><i>23 … 0</i></div></div></div>
 
-## 跨堆对象
-
-头是 16 字节，不存代码指针：别的进程不链接这个类型也能读、能回收这个对象。`mark` 和 `info` 是同样的两个字，所以块、行、清扫和私有堆共用代码。
-
 ## 块与它的元数据
 
 每个 32 KiB 的块有 128 行，每行 256 字节。每行一个 `u32` 标记：最后一次在这一行里发现活对象的回收的纪元。分配时在连续的空闲行里递增推进。
@@ -46,6 +42,6 @@ JS 的 `Value` 是一个 NaN-boxing 的 64 位字。double 原样存放；其余
 
 ## 例子：一个 JS 字符串
 
-`JsStr` 是 32 字节的字段，文本放在尾巴里。40 字节的 ASCII 字符串在私有堆里占 96 字节、12 个粒；晋升后占 88 字节。
+`JsStr` 是 32 字节的字段，文本放在尾巴里。40 字节的 ASCII 字符串占 88 字节、11 个粒。
 
-<div class="dg"><div class="dg-cap">私有堆里的「…40 个 ASCII 字节…」</div><div class="bf ruled"><div class="k1" style="--w:24"><b>头</b><small>24 B</small><u>0</u></div><div class="k2" style="--w:8"><b>buf</b><small>空，或视图读的缓冲区</small><u>24</u></div><div class="k2" style="--w:4"><b>len</b><small>UTF-8 字节数</small><u>32</u></div><div class="k2" style="--w:4"><b>units</b><small>UTF-16 码元数</small><u>36</u></div><div class="k2" style="--w:4"><b>start</b><small>视图起点</small><u>40</u></div><div class="k2" style="--w:4"><b>cap</b><small>可续写的空间</small><u>44</u></div><div class="k2" style="--w:4"><b>used</b><small>已认领，原子</small><u>48</u></div><div class="dim" style="--w:4"><b>填充</b><u>52</u></div><div class="k6" style="--w:40"><b>文本</b><small>40 B UTF-8</small><u>56</u><u class="end">96</u></div></div><div class="dg-note">非 ASCII 字符串的尾巴后面，对齐到 2 字节，再接 UTF-16 码元。</div></div>
+<div class="dg"><div class="dg-cap">堆里的「…40 个 ASCII 字节…」</div><div class="bf ruled"><div class="k1" style="--w:16"><b>头</b><small>16 B</small><u>0</u></div><div class="k2" style="--w:8"><b>buf</b><small>空，或视图读的缓冲区</small><u>16</u></div><div class="k2" style="--w:4"><b>len</b><small>UTF-8 字节数</small><u>24</u></div><div class="k2" style="--w:4"><b>units</b><small>UTF-16 码元数</small><u>28</u></div><div class="k2" style="--w:4"><b>start</b><small>视图起点</small><u>32</u></div><div class="k2" style="--w:4"><b>cap</b><small>可续写的空间</small><u>36</u></div><div class="k2" style="--w:4"><b>used</b><small>已认领，原子</small><u>40</u></div><div class="dim" style="--w:4"><b>填充</b><u>44</u></div><div class="k6" style="--w:40"><b>文本</b><small>40 B UTF-8</small><u>48</u><u class="end">88</u></div></div><div class="dg-note">非 ASCII 字符串的尾巴后面，对齐到 2 字节，再接 UTF-16 码元。</div></div>

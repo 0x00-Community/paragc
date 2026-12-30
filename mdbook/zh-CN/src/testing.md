@@ -9,23 +9,12 @@
 | `tests/word.rs` | `WordSlot` 经历完整、年轻、并发回收 |
 | `tests/handle.rs` | Handle：各种年轻回收模式下对象在它下面搬动、老对象不经屏障持有、表项重用、并发标记、id 变回 Handle |
 | `tests/scope.rs` | 嵌套 scope：在 scope 里回收、在两个小 scope 之间把对象带出去 |
+| `tests/image.rs` | 文件里的堆：写出、由别的进程打开、映射到别的地址、损坏或类型不符时拒绝；fat 指针 |
+| `tests/ephemeron.rs`、`tests/snapshot.rs`、`tests/storageunit.rs`、`tests/external.rs` | ephemeron、快照、存储单元、堆外计入的字节 |
+| `tests/leaks.rs`、`tests/liveness.rs`、`tests/barrier.rs`、`tests/out_of_memory.rs`、`tests/threads.rs` | 不泄漏、不丢活对象、写屏障、内存或线程不够 |
 
 README 的验证表列了每一条测试和它检查什么。`Scope` 上的两个 `compile_fail` 文档测试检查借用规则：回收之后还用
 `ScopeLocal`，以及把一个堆的对象写进另一个堆。
-
-## 结果（0.7.0）
-
-| 文件 | 测试数 | 结果 |
-| --- | ---: | --- |
-| `gc.rs` | 26 | 通过 |
-| `weak.rs` | 8 | 通过 |
-| `far.rs` | 7 | 通过 |
-| `word.rs` | 5 | 通过 |
-| `handle.rs` | 5 | 通过 |
-| `scope.rs` | 2 | 通过 |
-| 文档测试（README 示例、两个 `compile_fail`） | 3 | 通过 |
-
-clippy 没有警告。
 
 ## 怎么跑
 
@@ -33,8 +22,7 @@ clippy 没有警告。
 cargo test --test gc -- --exact <name>
 ```
 
-`promotion_into_attached_cross_heap` 在一个测试里依次跑好几个场景，因为一个进程同时只能占一次固定地址区，而同一文件的测试
-在并行线程上跑。
+要用到别的进程的测试，会把自己的程序再启动一次，任务写在环境变量里（`tests/image.rs`）。
 
 ## Miri
 

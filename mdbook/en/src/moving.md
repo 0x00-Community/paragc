@@ -36,7 +36,7 @@ Moving costs a copy, so paragc only does it when it buys something you notice:
 
 The collector leaves a forwarding address in the old copy and rewrites every reference it knows about:
 
-<div class="dg"><div class="dg-cap">The old copy after a move</div><div class="bf"><div class="k7" style="--w:4"><b>mark</b><small>FORWARDED set</small><i>bit 31</i></div><div class="k2" style="--w:4"><b>info</b></div><div class="k3" style="--w:8"><b>visit</b></div><div class="k1" style="--w:8"><b>drop</b><small>→ new address</small></div><div class="dim" style="--w:20"><b>T</b><small>old data, never read again</small></div></div></div>
+<div class="dg"><div class="dg-cap">The old copy after a move</div><div class="bf"><div class="k7" style="--w:4"><b>mark</b><small>FORWARDED set</small><i>bit 31</i></div><div class="k2" style="--w:4"><b>info</b></div><div class="k3" style="--w:8"><b>type</b><small>→ new address</small></div><div class="dim" style="--w:20"><b>T</b><small>old data, never read again</small></div></div></div>
 
 - **`ScopeLocal` handles** cannot exist during a move: they are borrows of their scope, and a moving collection takes `&mut` the heap or the scope.
 - **Edges inside objects** (`ScopeLocal`, `Slot`, `WordSlot` fields) are rewritten through `Trace::relocate`, which `#[derive(Trace)]` generates.

@@ -12,10 +12,6 @@ An object is a 16-byte header, the data, and an optional tail, rounded up to 8 b
 
 <div class="dg"><div class="dg-cap"><code>info</code> · u32</div><div class="bf"><div class="k7" style="--w:3"><b>L</b><small>large</small><i>31</i></div><div class="k3" style="--w:3"><b>P</b><small>count parity</small><i>30</i></div><div class="k4" style="--w:6"><b>RC</b><small>reference count · sticks at 63</small><i>29 … 24</i></div><div class="k2" style="--w:20"><b>granules</b><small>size in granules · × 8 B, header included</small><i>23 … 0</i></div></div></div>
 
-## A cross-heap object
-
-The header is 16 bytes and holds no code pointer: another process may read and collect the object without linking its type. `mark` and `info` are the same two words, so blocks, lines and sweeping share their code with the private heap.
-
 ## A block and its metadata
 
 Every 32 KiB block has 128 lines of 256 bytes. Each line has a `u32` mark: the epoch of the last collection that found something alive in it. Allocation bumps through runs of free lines.
@@ -46,6 +42,6 @@ A JS `Value` is one NaN-boxed 64-bit word. A double is stored as it is. Every ot
 
 ## Example: a JS string
 
-`JsStr` is 32 bytes of fields with its text in the tail. A 40-byte ASCII string takes 96 bytes, 12 granules, in a private heap, and 88 bytes once promoted.
+`JsStr` is 32 bytes of fields with its text in the tail. A 40-byte ASCII string takes 88 bytes, 11 granules.
 
-<div class="dg"><div class="dg-cap">"…40 ASCII bytes…" in a private heap</div><div class="bf ruled"><div class="k1" style="--w:24"><b>header</b><small>24 B</small><u>0</u></div><div class="k2" style="--w:8"><b>buf</b><small>none, or the buffer a view reads</small><u>24</u></div><div class="k2" style="--w:4"><b>len</b><small>UTF-8 bytes</small><u>32</u></div><div class="k2" style="--w:4"><b>units</b><small>UTF-16 units</small><u>36</u></div><div class="k2" style="--w:4"><b>start</b><small>view start</small><u>40</u></div><div class="k2" style="--w:4"><b>cap</b><small>room to append</small><u>44</u></div><div class="k2" style="--w:4"><b>used</b><small>claimed, atomic</small><u>48</u></div><div class="dim" style="--w:4"><b>pad</b><u>52</u></div><div class="k6" style="--w:40"><b>text</b><small>40 B UTF-8</small><u>56</u><u class="end">96</u></div></div><div class="dg-note">A non-ASCII string continues the tail with padding to 2 and its UTF-16 code units.</div></div>
+<div class="dg"><div class="dg-cap">"…40 ASCII bytes…" in the heap</div><div class="bf ruled"><div class="k1" style="--w:16"><b>header</b><small>16 B</small><u>0</u></div><div class="k2" style="--w:8"><b>buf</b><small>none, or the buffer a view reads</small><u>16</u></div><div class="k2" style="--w:4"><b>len</b><small>UTF-8 bytes</small><u>24</u></div><div class="k2" style="--w:4"><b>units</b><small>UTF-16 units</small><u>28</u></div><div class="k2" style="--w:4"><b>start</b><small>view start</small><u>32</u></div><div class="k2" style="--w:4"><b>cap</b><small>room to append</small><u>36</u></div><div class="k2" style="--w:4"><b>used</b><small>claimed, atomic</small><u>40</u></div><div class="dim" style="--w:4"><b>pad</b><u>44</u></div><div class="k6" style="--w:40"><b>text</b><small>40 B UTF-8</small><u>48</u><u class="end">88</u></div></div><div class="dg-note">A non-ASCII string continues the tail with padding to 2 and its UTF-16 code units.</div></div>

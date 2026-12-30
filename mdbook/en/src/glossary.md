@@ -7,7 +7,7 @@
 | granule | 8 B, the allocation alignment |
 | epoch | the number a collection writes into mark words and line marks; never cleared |
 | scope | `Heap::scope`, a call during which the thread may allocate and use `ScopeLocal` handles |
-| brand | `'heap` (or `'xheap`), the lifetime that ties everything of one heap together; also the `brand!` type mapping `'heap` and `'scope` back onto a stored type |
+| brand | `'heap`, the lifetime that ties everything of one heap together; also the `brand!` type mapping `'heap` and `'scope` back onto a stored type |
 | scope | a stretch of work on a heap; scopes nest, and an exclusive one may collect ([Scopes and lifetimes](scopes.md)) |
 | root | `ScopeGlobal<'heap, 'heap, B>`, a handle with no lifetime that keeps its object alive |
 | handle | `Handle<'heap, 'scope, T>`, a reference to an entry of the handle table; moving the object rewrites the entry, never the handle |

@@ -36,7 +36,7 @@ assert_eq!(heap.scope(|m| m.scope_in(&root).value), 1);   // 对象还是那个�
 
 回收器在旧副本里留下转发地址，并改写它知道的每一个引用：
 
-<div class="dg"><div class="dg-cap">搬动之后的旧副本</div><div class="bf"><div class="k7" style="--w:4"><b>mark</b><small>置 FORWARDED</small><i>bit 31</i></div><div class="k2" style="--w:4"><b>info</b></div><div class="k3" style="--w:8"><b>visit</b></div><div class="k1" style="--w:8"><b>drop</b><small>→ 新地址</small></div><div class="dim" style="--w:20"><b>T</b><small>旧数据，不会再读</small></div></div></div>
+<div class="dg"><div class="dg-cap">搬动之后的旧副本</div><div class="bf"><div class="k7" style="--w:4"><b>mark</b><small>置 FORWARDED</small><i>bit 31</i></div><div class="k2" style="--w:4"><b>info</b></div><div class="k3" style="--w:8"><b>type</b><small>→ 新地址</small></div><div class="dim" style="--w:20"><b>T</b><small>旧数据，不会再读</small></div></div></div>
 
 - **`ScopeLocal`** 在搬动时不可能存在：它是对所属 scope 的借用，而会搬对象的回收要取 `&mut` 堆或这个 scope。
 - **对象里的边**（`ScopeLocal`、`Slot`、`WordSlot` 字段）经 `Trace::relocate` 改写，`#[derive(Trace)]` 会生成它。

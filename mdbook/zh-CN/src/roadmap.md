@@ -15,16 +15,10 @@
 | 0.7.2 | 回收阈值：`Heap::set_collect_threshold`、`Heap::on_collect_needed`（该回收时每轮调一次，每次回收重新武装）、手动触发 `Heap::request_collect` / `Scope::request_collect`；`collect_if_needed` 用同一个阈值 |
 | 0.7.3 | 给 j8 的普通对象用的跨堆：`Shared::shareable`（逐个对象决定是否提升），指向留在私有堆的对象的边成为钉住的槽；`Scope::alloc_shared_handle`（句柄条目放在跨堆里，`Handle` / `HandleSlot` 是 `Shared`）；`alloc_handle_tail` / `alloc_shared_handle_tail`；`Heap::attach_cross_heap` 能接管原主人已不在的持久化跨堆 |
 | 0.8.0 | 存储单元顶替字节上限（不兼容的 API 改动）：`Heap::su_current`、`Heap::effective`、`Heap::watch_su` / `Heap::set_su_level` / `Heap::unwatch_su`；去掉 `Heap::set_limit`、`Heap::on_limit`、`Scope::set_limit`（[怎样迁移](storage-units.md)） |
+| 未发布 | 一个堆就是一个 `Segment`，可以是文件：`Heap::dump`、`Heap::save`、`Heap::open`；对象头里存类型编号，头缩到 16 字节；`Fat`：从堆外指向对象的指针。去掉：跨堆与 `crossheap` feature 的全部内容、`Far` 与一起回收、弱引用清空通知 |
 
 ## 接下来
 
-- **j8 的跨进程 JS 对象**，分段做：
-  1. isolate 挂跨堆，一轮结束时给共享对象签名（已完成）；
-  2. 字符串进 GC 堆（已完成）；
-  3. shape 和编译好的函数进 GC 堆，经 Handle 引用；
-  4. 普通对象与数组；
-  5. 函数，字节码放进跨堆；
-  6. 宿主对象，经主人与信箱代办。
-- **跨堆的并发标记、年轻回收和引用计数**，让大的共享老年代不再意味着长停顿。
-- **挂着跨堆时的并发标记。**
+- **j8 的堆放进文件**：先要让它的对象都自足（[还缺什么](limits.md)）。
+- **几个进程同时在一个堆里工作。** 现在是轮流用（[文件里的堆](files.md)）。
 - **并发年轻回收**，以及一个字大小的 `Slot`。

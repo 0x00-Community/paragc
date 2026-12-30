@@ -7,7 +7,7 @@
 | 粒（granule） | 8 B，分配对齐 |
 | 纪元（epoch） | 回收写进标记字和行标记的编号；从不清零 |
 | scope | `Heap::scope`，线程在其中可以分配、使用 `ScopeLocal` Handle 的一次调用 |
-| Brand | `'heap`（或 `'xheap`），把一个堆的所有东西绑在一起的生命周期；也指把 `'heap`、`'scope` 映射回存储类型的 `brand!` 类型 |
+| Brand | `'heap`，把一个堆的所有东西绑在一起的生命周期；也指把 `'heap`、`'scope` 映射回存储类型的 `brand!` 类型 |
 | scope | 在一个堆上的一段工作；scope 可以嵌套，独占的 scope 可以在内部回收（[Scope 与生命周期](scopes.md)） |
 | 根（root） | `ScopeGlobal<'heap, 'heap, B>`，不带生命周期、让对象存活的 Handle |
 | Handle | `Handle<'heap, 'scope, T>`，指向 Handle 表某一项的引用；对象搬家只改写表项，Handle 本身不变 |

@@ -1,6 +1,6 @@
 [book]
 title = "paragc：Rust 的并行垃圾回收器"
-description = "paragc 的完整讲解：Immix 式私有堆、并发与年轻回收、引用计数、堆之间的引用、跨进程共享的跨堆"
+description = "paragc 的完整讲解：Immix 式私有堆、并发与年轻回收、引用计数、文件里的堆、堆之间的指针"
 authors = ["0x00 Community"]
 language = "zh-CN"
 src = "src"

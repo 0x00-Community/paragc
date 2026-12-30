@@ -9,4 +9,4 @@ These hold for every part of paragc. A design that breaks one of them is rejecte
 
 Where the code does not meet principle 1 yet:
 
-- a process killed between taking a block or an entry and recording it leaves that block or entry **unusable for good**.
+- the type table only grows: a type that a heap has seen keeps its number until the heap ends. There are at most as many as types in the program.
