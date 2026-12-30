@@ -20,7 +20,7 @@ The source is flat; similar things live together:
 | `layout.rs` | blocks, lines, headers |
 | `pages.rs` | takes blocks and runs of blocks from the segment |
 | `segment.rs` | the segment: addresses and memory of one heap, which can be a file |
-| `heap/image.rs` | writes a heap to a file and opens one |
+| `image.rs` | writes a heap to a file and opens one |
 | `types.rs` | the type table: numbers, keys, trace and drop functions |
 | `mark.rs` | `Trace`, `Tracer`, the work-stealing crew, the copier |
 | `sweep.rs` | sweeping and large objects |
