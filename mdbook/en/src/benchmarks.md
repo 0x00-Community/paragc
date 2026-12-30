@@ -14,7 +14,6 @@ are in [`benches/benchmark.md`](https://github.com/0x00-Community/paragc/blob/ma
 | GCBench, 4 threads | **54.3** | 90.6 | – | – | – |
 | Many mutators, 16 threads | **8.9** | – | – | 321.8 | – |
 | Fragmentation (~80 MB live), RSS after / peak MB | **111 / 416** | 444 / 1896 | – | – | – |
-| Public heap: pause, 16 threads / GCBench, 1 thread | 3.3 / 72.5 | – | – | – | – |
 
 How to read them:
 

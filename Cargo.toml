@@ -34,13 +34,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# Cross-heap (public heaps on shared memory, sharing across processes): Linux only; on other platforms the feature compiles to nothing
-crossheap = []
-
-[package.metadata.docs.rs]
-features = ["crossheap"]
-
 [dependencies]
 paragc-macros.workspace = true
 crossbeam-deque = "0.8.8"

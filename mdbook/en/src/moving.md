@@ -56,7 +56,6 @@ The collector leaves a forwarding address in the old copy and rewrites every ref
 | `ScopeGlobal<'heap, 'heap, B>`, `Weak<B>` | the collector rewrites their table slots |
 | fields of heap objects | rewritten by `Trace::relocate` |
 | the tag bits of a `WordSlot` word | only the low 48 bits change |
-| `CrossHeapSlot`, `CrossHeapGlobal::index`, `CrossHeapWeak`, `Signature` | they name cross-heap objects, which never move |
 | values copied out of the object | they are yours |
 
 ## What breaks, and what to do instead

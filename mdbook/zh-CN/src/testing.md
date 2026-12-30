@@ -10,8 +10,6 @@
 | `tests/handle.rs` | Handle：各种年轻回收模式下对象在它下面搬动、老对象不经屏障持有、表项重用、并发标记、id 变回 Handle |
 | `tests/scope.rs` | 嵌套 scope：在 scope 里回收、在两个小 scope 之间把对象带出去 |
 | `tests/far.rs` | `Far`、入口不搬、一起回收、私有堆之间的环 |
-| `tests/cross_heap.rs` | 单进程里的跨堆：指针图、大对象、映射两次、`CrossHeapRef`、一起回收、弱引用、签名、信箱、收缩、晋升、尾巴（需要 `--features crossheap`） |
-| `tests/processes.rs` | 多个进程共用一个堆：杀 mutator、杀回收方、随机杀、重启、堆号、8 个进程杀一半（需要 `--features crossheap`） |
 
 README 的验证表列了每一条测试和它检查什么。`Scope` 上的两个 `compile_fail` 文档测试检查借用规则：回收之后还用
 `ScopeLocal`，以及把一个堆的对象写进另一个堆。
@@ -26,8 +24,6 @@ README 的验证表列了每一条测试和它检查什么。`Scope` 上的两�
 | `word.rs` | 5 | 通过 |
 | `handle.rs` | 5 | 通过 |
 | `scope.rs` | 2 | 通过 |
-| `cross_heap.rs` | 18 | 通过 |
-| `processes.rs` | 9 | 通过 |
 | 文档测试（README 示例、两个 `compile_fail`） | 3 | 通过 |
 
 开不开 `crossheap`，clippy 都没有警告。
@@ -36,8 +32,6 @@ README 的验证表列了每一条测试和它检查什么。`Scope` 上的两�
 
 ```sh
 cargo test --test gc -- --exact <name>
-cargo test --features crossheap --test cross_heap
-cargo test --features crossheap --test processes
 ```
 
 `promotion_into_attached_cross_heap` 在一个测试里依次跑好几个场景，因为一个进程同时只能占一次固定地址区，而同一文件的测试

@@ -38,16 +38,6 @@
 
 - [Far 引用与一起回收](far.md)
 
-# 跨堆（Linux，feature `crossheap`）
-
-- [概览](crossheap.md)
-- [一个 JS 对象怎么跨进程](walkthrough.md)
-- [地址空间与文件布局](crossheap-layout.md)
-- [对象、类型与指针图](crossheap-objects.md)
-- [进程、崩溃与寿命](crossheap-processes.md)
-- [弱引用、签名与信箱](crossheap-weak.md)
-- [晋升：把跨堆当老年代](promotion.md)
-
 # 质量与路线
 
 - [测试与 Miri](testing.md)

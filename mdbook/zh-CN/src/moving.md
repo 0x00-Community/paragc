@@ -56,7 +56,6 @@ assert_eq!(heap.scope(|m| m.scope_in(&root).value), 1);   // 对象还是那个�
 | `ScopeGlobal<'heap, 'heap, B>`、`Weak<B>` | 回收器改写它们的表槽 |
 | 堆对象的字段 | 由 `Trace::relocate` 改写 |
 | `WordSlot` 字的标签位 | 只有低 48 位会变 |
-| `CrossHeapSlot`、`CrossHeapGlobal::index`、`CrossHeapWeak`、`Signature` | 它们指的是跨堆对象，而跨堆对象从不搬 |
 | 从对象里复制出来的值 | 它们归你了 |
 
 ## 哪些会坏，该怎么做

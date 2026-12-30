@@ -21,17 +21,16 @@
 //! Memory freed in destructors was mostly allocated on mutator threads, and freeing it across threads makes the allocator contend (glibc's arena locks).
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::alloc::{Layout, alloc, dealloc};
 
 use crossbeam_deque::{Injector, Steal, Worker};
 use crossbeam_utils::Backoff;
 
-#[cfg(all(target_os = "linux", not(miri)))]
-use crate::layout::LARGE_MMAP;
-use crate::layout::{Block, Core, Finalize, GRANULE, Header, SOLO_BUDGET, State};
+use crate::layout::{Block, Header, SOLO_BUDGET, State};
 use crate::mark::{Tracer, TracerInternal};
+use crate::pages::Pages;
 use crate::storageunit::Footprint;
 use crate::sync::{Bell, Panics, Pool};
+use crate::types::Types;
 
 /// A separately allocated large object (header pointer).
 #[derive(Clone, Copy)]
@@ -43,45 +42,19 @@ unsafe impl Send for Large {}
 unsafe impl Sync for Large {}
 
 impl Large {
-    pub fn layout(bytes: usize) -> Layout {
-        Layout::from_size_align(bytes, GRANULE).expect("object too large")
-    }
-
-    /// Allocate `bytes` bytes (at least a header, at most [`crate::MAX_OBJECT`]): on Linux, sizes of at least [`LARGE_MMAP`] get their own mapping (returned to the system when freed); the rest use the global allocator.
-    /// None when the system has no memory for it. [`Large::free`] gives it back the same way, from the size the object's header holds.
-    pub fn alloc(bytes: usize) -> Option<NonNull<u8>> {
-        #[cfg(all(target_os = "linux", not(miri)))]
-        if bytes >= LARGE_MMAP {
-            // SAFETY: an anonymous private mapping with valid arguments
-            let p = unsafe { libc::mmap(core::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-            return if p == libc::MAP_FAILED { None } else { NonNull::new(p.cast()) };
-        }
-        // SAFETY: the size is non-zero (at least a header)
-        NonNull::new(unsafe { alloc(Self::layout(bytes)) })
-    }
-
     fn header(&self) -> &Header {
         // SAFETY: the header stays valid while the large object lives
         unsafe { self.0.as_ref() }
     }
 
-    /// Finalize and free. SAFETY (caller): it is dead and nobody touches it again.
-    unsafe fn free(self, panics: &Panics) {
+    /// Finalize and free. SAFETY (caller): it is dead, of the heap `pages` belongs to, and nobody touches it again.
+    unsafe fn free(self, pages: &Pages, panics: &Panics) {
         let bytes = self.header().bytes();
-        // Objects promoted into a cross-heap (moved away) have no destructor; the destructor word holds the new address
-        if !self.header().is_forwarded() {
-            // SAFETY: not marked ⇒ unreachable
-            let mut left = Some(self.0.as_ptr());
-            panics.through(|| left.take().map(|h| unsafe { Header::finalize(h) }));
-        }
-        #[cfg(all(target_os = "linux", not(miri)))]
-        if bytes >= LARGE_MMAP {
-            // SAFETY: mapped by Large::alloc with the same byte count
-            unsafe { libc::munmap(self.0.as_ptr().cast(), bytes) };
-            return;
-        }
-        // SAFETY: the memory comes from Large::alloc with the same layout
-        unsafe { dealloc(self.0.as_ptr().cast(), Self::layout(bytes)) };
+        // SAFETY: not marked ⇒ unreachable
+        let mut left = Some(self.0.as_ptr());
+        panics.through(|| left.take().map(|h| unsafe { Header::finalize(h, &pages.types) }));
+        // SAFETY: allocated with the size its header holds, and finalized
+        unsafe { pages.give_run(self.0.cast(), bytes) };
     }
 }
 
@@ -109,6 +82,8 @@ pub trait Sink {
     fn large(&self, survivor: Large);
     /// Where what dies is counted off
     fn footprint(&self) -> &Footprint;
+    /// The memory and the types of the heap
+    fn pages(&self) -> &Pages;
     /// Where the panics of destructors go
     fn panics(&self) -> &Panics;
 }
@@ -166,30 +141,30 @@ impl Sweeper {
     }
 
     /// Take an unswept block and sweep it. Returns None when there is nothing left to take. Call [`Sweeper::finished`] after handing out the result.
-    pub fn sweep_next_block(&self, footprint: &Footprint, panics: &Panics) -> Option<Outcome> {
-        let (b, state) = self.sweep_claimed(footprint, panics, None)?;
-        Some(self.settle(b, state))
+    pub fn sweep_next_block(&self, sink: &impl Sink) -> Option<Outcome> {
+        let (b, state) = self.sweep_claimed(sink, None)?;
+        Some(self.settle(b, state, sink.pages()))
     }
 
     /// Take an unswept block and sweep it (`deferred`: see [`Block::sweep`]); returns the block and its state.
-    fn sweep_claimed(&self, footprint: &Footprint, panics: &Panics, deferred: Option<&mut Vec<usize>>) -> Option<(Block, State)> {
+    fn sweep_claimed(&self, sink: &impl Sink, deferred: Option<&mut Vec<usize>>) -> Option<(Block, State)> {
         let i = self.next_block.fetch_add(1, Ordering::AcqRel);
         let b = *self.blocks.get(i)?;
         // SAFETY: this round's marking is complete; the block was given to this taker only and nobody allocates into it before it is swept
-        let (state, live, dead) = unsafe { b.sweep::<Header>(self.epoch, panics, deferred) };
+        let (state, live, dead) = unsafe { b.sweep(self.epoch, &sink.pages().types, sink.panics(), deferred) };
         self.live.fetch_add(live, Ordering::Relaxed);
-        footprint.small_died(dead);
+        sink.footprint().small_died(dead);
         Some((b, state))
     }
 
     /// Where a swept block goes (its dead objects are all finalized).
-    fn settle(&self, b: Block, state: State) -> Outcome {
+    fn settle(&self, b: Block, state: State, pages: &Pages) -> Outcome {
         match state {
             State::Full => Outcome::Full(b),
             State::Recyclable => {
                 if self.discard {
                     // SAFETY: dead objects are finalized and nothing in the free lines is needed; the block has not been handed out
-                    unsafe { b.discard_free_lines(self.epoch) };
+                    unsafe { b.discard_free_lines(self.epoch, pages) };
                 }
                 Outcome::Usable(b)
             }
@@ -230,7 +205,7 @@ impl Sweeper {
         } else {
             sink.footprint().large_died(l.header().bytes());
             // SAFETY: this round's marking is complete and it is not marked ⇒ unreachable; this large object was given to this taker only
-            unsafe { l.free(sink.panics()) };
+            unsafe { l.free(sink.pages(), sink.panics()) };
         }
         self.finished();
         true
@@ -240,12 +215,12 @@ impl Sweeper {
     /// the caller finalizes on the spot and handles a batch of pending items after each block.
     fn work(&self, sink: &impl Sink, defer: bool, caller: bool) {
         let mut dead = Vec::new();
-        while let Some((b, state)) = self.sweep_claimed(sink.footprint(), sink.panics(), defer.then_some(&mut dead)) {
+        while let Some((b, state)) = self.sweep_claimed(sink, defer.then_some(&mut dead)) {
             if defer {
                 self.pending.push(Pending::Block(b, state, core::mem::take(&mut dead)));
                 continue;
             }
-            sink.block(self.settle(b, state));
+            sink.block(self.settle(b, state, sink.pages()));
             self.finished();
             if caller {
                 self.drain(sink);
@@ -263,15 +238,15 @@ impl Sweeper {
                     sink.panics().through(|| {
                         for addr in dead.by_ref() {
                             // SAFETY: objects judged dead while sweeping, not yet finalized; nobody touches the block before it is handed out
-                            unsafe { <Header as Finalize>::finalize(core::ptr::with_exposed_provenance::<Core>(addr)) };
+                            unsafe { Header::finalize(core::ptr::with_exposed_provenance(addr), &sink.pages().types) };
                         }
                     });
-                    sink.block(self.settle(b, state));
+                    sink.block(self.settle(b, state, sink.pages()));
                 }
                 Steal::Success(Pending::Large(l)) => {
                     sink.footprint().large_died(l.header().bytes());
                     // SAFETY: a large object judged dead, only on the pending list
-                    unsafe { l.free(sink.panics()) }
+                    unsafe { l.free(sink.pages(), sink.panics()) }
                 }
                 Steal::Retry => continue,
                 Steal::Empty => return,
@@ -298,6 +273,7 @@ pub struct Releaser<'h> {
     /// Blocks in which objects were released (lines recomputed at the next pause)
     dirty: &'h Injector<Block>,
     footprint: &'h Footprint,
+    types: &'h Types,
     panics: &'h Panics,
     /// Old means: mark epoch equals this
     epoch: u32,
@@ -309,9 +285,9 @@ pub struct Releaser<'h> {
 
 impl<'h> Releaser<'h> {
     /// `decs`: the objects to decrement (header addresses). With `parallel_drop` false, objects brought to zero are finalized only on the caller's thread.
-    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, panics: &'h Panics, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
+    pub fn new(decs: &'h Injector<usize>, dirty: &'h Injector<Block>, footprint: &'h Footprint, types: &'h Types, panics: &'h Panics, epoch: u32, parity: bool, parallel_drop: bool) -> Self {
         let pending = (!parallel_drop).then(Injector::new);
-        Self { decs, dirty, footprint, panics, epoch, parity, pending }
+        Self { decs, dirty, footprint, types, panics, epoch, parity, pending }
     }
 
     /// The calling thread first releases alone, up to [`SOLO_BUDGET`] objects; as in marking, others are woken only if work is left then, as many as a heap of `units` deserves.
@@ -390,9 +366,9 @@ impl<'h> Releaser<'h> {
         }
         let mut children = Vec::new();
         let seed = Worker::new_lifo();
-        let mut t = Tracer::releasing(&seed, &mut children);
+        let mut t = Tracer::releasing(&seed, self.types, &mut children);
         // SAFETY: not yet finalized; release mode only reads its edges; once the count is zero only the thread that got true touches it
-        unsafe { Header::visit(header, &mut t) };
+        unsafe { Header::visit(header, self.types, &mut t) };
         for child in children {
             local.push(child);
         }
@@ -410,6 +386,6 @@ impl<'h> Releaser<'h> {
         block.clear_start(header.cast());
         self.dirty.push(block);
         // SAFETY: count zero ⇒ no counted references and unreachable for mutators (see the module docs); only the thread that brought it to zero (or the caller it handed it to) touches it
-        unsafe { Header::finalize(header) };
+        unsafe { Header::finalize(header, self.types) };
     }
 }

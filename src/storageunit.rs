@@ -116,7 +116,7 @@ impl Drop for ExternalCharge {
     }
 }
 
-/// The bytes behind the units, apart from the blocks held (counted where they are handed out, by [`crate::layout::Pages`]).
+/// The bytes behind the units, apart from the blocks held (counted where they are handed out, by [`crate::pages::Pages`]).
 #[derive(Default)]
 pub struct Footprint {
     /// Bytes of the objects in blocks

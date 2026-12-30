@@ -46,8 +46,7 @@ end of marking.
   because the header size covers it;
 - the type keeps the tail's length itself.
 
-j8 stores the bytes of every JS string this way. `alloc_shared_tail` is the same for shareable objects (see
-[Promotion](promotion.md)).
+j8 stores the bytes of every JS string this way.
 
 The tail's length comes from the program, so it can be larger than one object may be (`MAX_OBJECT`, header and value
 included). `Scope::try_alloc_tail` (and `try_alloc_handle_tail`, `try_alloc_shared_tail`, `try_alloc_shared_handle_tail`)

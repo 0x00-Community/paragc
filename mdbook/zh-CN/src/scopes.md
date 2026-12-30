@@ -8,7 +8,6 @@ paragc 的每个 Handle 都要回答两个问题：**属于哪个堆**，以及*
 | 生命周期 | 含义 | 谁带着它 |
 | --- | --- | --- |
 | `'heap` | 一个私有堆（Brand：每个堆都有自己的） | `Heap<'heap>`、`Scope<'heap, _>`、这个堆的所有指针类型、`ScopeGlobal`、`Weak`、`Far` |
-| `'xheap` | 一个跨堆（共享内存） | `CrossHeap<'xheap>`、`CrossHeapScope<'xheap, _>`、`CrossHeapLocal`、`CrossHeapSlot`、`CrossHeapRef`、`CrossHeapGlobal` |
 | `'scope` | 对一个 scope 的借用：直接指针能用多久 | `ScopeLocal<'heap, 'scope, T>`，以及对象里的槽（`Slot`、`WordSlot`、`HandleSlot`） |
 
 scope 自己还有一个生命周期，即 `Scope<'heap, 'life>` 里的 `'life`：这个 scope 存在多久。为某个 scope 保留的根

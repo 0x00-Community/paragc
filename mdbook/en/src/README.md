@@ -8,8 +8,7 @@ by several processes. It is written for two kinds of readers:
 - **Contributors** who want to change the collector and need the invariants that hold it together.
 
 paragc is a tracing garbage collector with an Immix-style mark-region heap. Many threads allocate at once, collections
-mark and sweep on every core, and nothing in it takes a lock. On Linux, the `crossheap` feature adds heaps that live in
-shared memory: other processes map them, read and write their objects, and find objects by a signature.
+mark and sweep on every core, and nothing in it takes a lock.
 
 ## How to read it
 
@@ -19,7 +18,6 @@ shared memory: other processes map them, read and write their objects, and find 
 | Getting started | What paragc is, a first program, the handle types and why they carry brands |
 | The private heap | The in-process heap: layout, allocation, storage units, marking, sweeping, concurrent work, evacuation, young collections, reference counting, weak references |
 | Between heaps | Direct references from one private heap into another, and collecting cycles that span them |
-| Cross-heap | Heaps on shared memory: address space, file layout, objects without code, processes that die at any moment, weak references and signatures across processes, promotion of private objects into a cross-heap |
 | Quality and roadmap | Tests, Miri, benchmarks, code rules, known limits and what comes next |
 
 Every page states the current behaviour of the code on `main`. When a page and the code disagree, the code wins; please

@@ -19,7 +19,6 @@ paragc is **a tracing garbage collector for Rust programs that share one heap ac
 | Reference counting | Old objects carry a small count, settled at young collections and released in the background (the LXR design). Full tracing only runs every few rounds, for cycles. |
 | Weak references | `Weak<B>` does not keep its target alive; every kind of collection clears or moves it. |
 | References between heaps | `Far` points straight from one private heap into another; `collect_group` reclaims cycles across them. |
-| Cross-heap (Linux) | A `CrossHeap` lives in a shared-memory file. Several processes map it and use it at once, a killed process never blocks the others, and objects can be signed and found from another process. |
 
 ## Where it is used
 

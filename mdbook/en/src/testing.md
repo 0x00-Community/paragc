@@ -10,8 +10,6 @@
 | `tests/handle.rs` | handles: objects moving under them in every young mode, old holders without a barrier, entry reuse, concurrent marking, ids turned back into handles |
 | `tests/scope.rs` | nested scopes: collecting inside a scope, carrying objects out between inner scopes |
 | `tests/far.rs` | `Far`, pinning, group collections, cross-heap cycles of private heaps |
-| `tests/cross_heap.rs` | cross-heaps in one process: pointer maps, large objects, two mappings, `CrossHeapRef`, group collections, weak references, signatures, mailbox, shrink, promotion, tails (needs `--features crossheap`) |
-| `tests/processes.rs` | several processes on one heap: killed mutators, killed collectors, random kills, restarts, heap numbers, 8 processes with half killed (needs `--features crossheap`) |
 
 The README's verification table lists every test and what it checks. Two `compile_fail` doc tests on `Scope` check
 the borrow rules: a `ScopeLocal` used after a collection in its scope, and an object of one heap written into another's.
@@ -26,8 +24,6 @@ the borrow rules: a `ScopeLocal` used after a collection in its scope, and an ob
 | `word.rs` | 5 | pass |
 | `handle.rs` | 5 | pass |
 | `scope.rs` | 2 | pass |
-| `cross_heap.rs` | 18 | pass |
-| `processes.rs` | 9 | pass |
 | doc tests (README example, two `compile_fail`) | 3 | pass |
 
 clippy reports nothing, with and without `crossheap`.
@@ -36,8 +32,6 @@ clippy reports nothing, with and without `crossheap`.
 
 ```sh
 cargo test --test gc -- --exact <name>
-cargo test --features crossheap --test cross_heap
-cargo test --features crossheap --test processes
 ```
 
 `promotion_into_attached_cross_heap` runs several scenarios inside one test, because a process can hold the fixed region

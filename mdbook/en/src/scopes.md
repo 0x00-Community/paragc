@@ -9,7 +9,6 @@ introduced in 0.7.0.
 | Lifetime | Means | Carried by |
 | --- | --- | --- |
 | `'heap` | one private heap (a brand: every heap has its own) | `Heap<'heap>`, `Scope<'heap, _>`, every pointer type of that heap, `ScopeGlobal`, `Weak`, `Far` |
-| `'xheap` | one cross-heap (shared memory) | `CrossHeap<'xheap>`, `CrossHeapScope<'xheap, _>`, `CrossHeapLocal`, `CrossHeapSlot`, `CrossHeapRef`, `CrossHeapGlobal` |
 | `'scope` | a borrow of a scope: how long a direct pointer stays valid | `ScopeLocal<'heap, 'scope, T>`, and the slots inside objects (`Slot`, `WordSlot`, `HandleSlot`) |
 
 A scope also has a lifetime of its own, `'life` in `Scope<'heap, 'life>`: how long the scope exists. Roots kept for

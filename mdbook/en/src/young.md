@@ -43,6 +43,3 @@ points at young objects: when it changes, move it into a fresh object.
 
 - every 16 young collections while reference counts are trusted (`YOUNG_PER_FULL_RC`);
 - every 4 otherwise (`YOUNG_PER_FULL`).
-
-With a cross-heap attached, young evacuation is forced to `Full`, because promotion moves every shareable survivor (see
-[Promotion](promotion.md)).

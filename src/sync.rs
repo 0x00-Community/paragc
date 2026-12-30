@@ -1,4 +1,4 @@
-//! Concurrency primitives: the collector thread [`Pool`], the append-only segmented vector [`SegVec`] and push-only list [`PushList`], the lock-free [`Stack`] inside public heap files, and futex waits across processes.
+//! Concurrency primitives: the collector thread [`Pool`], the append-only segmented vector [`SegVec`] and the push-only list [`PushList`].
 //!
 //! A resident thread pool for collection: the heap's first collection starts `threads − 1` worker threads that live until the heap is dropped; the calling thread itself is worker 0.
 //!
@@ -13,11 +13,7 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
 use core::ptr::null_mut;
-#[cfg(crossheap)]
-use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
-#[cfg(crossheap)]
-use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
@@ -529,138 +525,6 @@ impl<T> PushList<T> {
 impl<T> Drop for PushList<T> {
     fn drop(&mut self) {
         drop(self.take());
-    }
-}
-
-/// Low 32 bits of a stack head: top index + 1 (0 = empty); the high 32 bits count changes (against ABA)
-#[cfg(crossheap)]
-const STACK_TOP: u64 = u32::MAX as u64;
-/// Shift of the change count in a stack head
-#[cfg(crossheap)]
-const STACK_TAG_SHIFT: u32 = u32::BITS;
-
-/// A lock-free stack inside the window (free blocks, returned entries): the head lives in the superblock and each element's "next" lives in its own table entry.
-#[cfg(crossheap)]
-pub struct Stack<'a> {
-    head: &'a AtomicU64,
-}
-
-#[cfg(crossheap)]
-impl<'a> Stack<'a> {
-    /// A stack whose head is `head`.
-    pub fn on(head: &'a AtomicU64) -> Self {
-        Self { head }
-    }
-
-    pub fn push(&self, i: u32, next: &AtomicU32) {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            next.store((head & STACK_TOP) as u32, Ordering::Relaxed);
-            let new = ((head >> STACK_TAG_SHIFT).wrapping_add(1) << STACK_TAG_SHIFT) | u64::from(i + 1);
-            match self.head.compare_exchange_weak(head, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
-        }
-    }
-
-    pub fn pop<'n>(&self, next_of: impl Fn(u32) -> &'n AtomicU32) -> Option<u32> {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            let top = (head & STACK_TOP) as u32;
-            let i = top.checked_sub(1)?;
-            // The "next" read may belong to an element someone just popped and changed: then the head's change count changed too and the CAS below fails
-            let next = next_of(i).load(Ordering::Relaxed);
-            let new = ((head >> STACK_TAG_SHIFT).wrapping_add(1) << STACK_TAG_SHIFT) | u64::from(next);
-            match self.head.compare_exchange_weak(head, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(i),
-                Err(now) => head = now,
-            }
-        }
-    }
-
-    /// Take the whole stack at once, earliest push first. The taken elements belong to the caller only.
-    pub fn take_all<'n>(&self, next_of: impl Fn(u32) -> &'n AtomicU32) -> Vec<u32> {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            if head & STACK_TOP == 0 {
-                return Vec::new();
-            }
-            let new = (head >> STACK_TAG_SHIFT).wrapping_add(1) << STACK_TAG_SHIFT;
-            match self.head.compare_exchange_weak(head, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(now) => head = now,
-            }
-        }
-        let mut out = Vec::new();
-        let mut top = (head & STACK_TOP) as u32;
-        while let Some(i) = top.checked_sub(1) {
-            out.push(i);
-            top = next_of(i).load(Ordering::Relaxed);
-        }
-        out.reverse();
-        out
-    }
-}
-
-#[cfg(crossheap)]
-/// A 32-bit word in shared memory used as a futex (without FUTEX_PRIVATE_FLAG, so it works across processes). Under Miri it degrades to yielding.
-pub trait FutexWord {
-    /// Sleep while the word still equals `expected`, at most `timeout` (waking does not guarantee the word changed; the caller checks again).
-    fn wait(&self, expected: u32, timeout: Duration);
-    /// Wake every thread sleeping on this word (in any process).
-    fn wake_all(&self);
-}
-
-#[cfg(all(crossheap, not(miri)))]
-impl FutexWord for AtomicU32 {
-    fn wait(&self, expected: u32, timeout: Duration) {
-        let ts = libc::timespec { tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX), tv_nsec: timeout.subsec_nanos().into() };
-        // SAFETY: the word stays valid in shared memory; FUTEX_WAIT only reads it
-        unsafe { libc::syscall(libc::SYS_futex, self.as_ptr(), libc::FUTEX_WAIT, expected, &raw const ts) };
-    }
-
-    fn wake_all(&self) {
-        // SAFETY: as above
-        unsafe { libc::syscall(libc::SYS_futex, self.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
-    }
-}
-
-#[cfg(all(crossheap, miri))]
-impl FutexWord for AtomicU32 {
-    fn wait(&self, _: u32, _: Duration) {
-        std::thread::yield_now();
-    }
-
-    fn wake_all(&self) {}
-}
-
-/// Backoff before trying again after a collector gave up its claim: a random duration (to stagger collectors contending at the same time so they do not collide every time),
-/// with a cap that doubles each time, up to [`Retry::MAX`].
-#[cfg(crossheap)]
-pub struct Retry {
-    round: u32,
-    /// Each collector's own random source (std's random seed), no global state
-    seed: std::collections::hash_map::RandomState,
-}
-
-#[cfg(crossheap)]
-impl Retry {
-    /// Cap of the first backoff
-    const BASE: Duration = Duration::from_millis(2);
-    /// Ceiling of the backoff cap
-    const MAX: Duration = Duration::from_millis(200);
-
-    pub fn new() -> Self {
-        Self { round: 0, seed: std::collections::hash_map::RandomState::new() }
-    }
-
-    pub fn pause(&mut self) {
-        let cap = Self::BASE.saturating_mul(1 << self.round.min(16)).min(Self::MAX);
-        let nanos = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX).max(1);
-        let jitter = std::hash::BuildHasher::hash_one(&self.seed, self.round) % nanos;
-        std::thread::sleep(Duration::from_nanos(jitter));
-        self.round += 1;
     }
 }
 

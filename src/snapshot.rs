@@ -7,6 +7,7 @@ use crossbeam_deque::Worker;
 
 use crate::layout::Header;
 use crate::mark::{Listing, Tracer, TracerInternal};
+use crate::types::Types;
 
 /// An object of a [`Snapshot`].
 #[derive(Clone, Debug)]
@@ -36,8 +37,8 @@ pub struct Snapshot {
 impl Snapshot {
     /// # Safety
     ///
-    /// `roots` are live objects of one heap, held exclusively, with no collection under way.
-    pub(crate) unsafe fn take(roots: impl IntoIterator<Item = *const Header>) -> Self {
+    /// `roots` are live objects of one heap, which `types` belongs to, held exclusively, with no collection under way.
+    pub(crate) unsafe fn take(types: &Types, roots: impl IntoIterator<Item = *const Header>) -> Self {
         let mut snapshot = Self::default();
         let mut numbers = HashMap::new();
         // Every object found, in the order of its number, with its first holder
@@ -56,7 +57,7 @@ impl Snapshot {
             let this = snapshot.objects.len();
             let mut listing = Listing::default();
             // SAFETY: a root, or held by a live object (see above)
-            unsafe { Header::visit(header, &mut Tracer::listing(&work, &mut listing)) };
+            unsafe { Header::visit(header, types, &mut Tracer::listing(&work, types, &mut listing)) };
             let from = snapshot.holds.len();
             snapshot.holds.extend(listing.holds.into_iter().map(|held| number(held, Some(this), &mut found)));
             // SAFETY: as above

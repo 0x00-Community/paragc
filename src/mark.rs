@@ -1,4 +1,4 @@
-//! Marking and tracing: [`Trace`] / [`Tracer`], the work-stealing marking workers [`Crew`], private-heap marking [`Marking`] and evacuation copying [`Copier`], and public-heap marking by pointer map [`Marker`].
+//! Marking and tracing: [`Trace`] / [`Tracer`], the work-stealing marking workers [`Crew`], marking [`Marking`] and evacuation copying [`Copier`].
 //!
 //! [`Trace`]: an object tells the collector what it references; [`Tracer`]: the collector's side, marking and handing new objects to the work queue.
 //!
@@ -13,12 +13,6 @@
 //!
 //! During evacuation each collector thread has a copy buffer: it bump-allocates in the holes of target blocks and copies each moved object whole;
 //! the new copy is marked with this round (including line marks and start bits). Target blocks come first from the "can move into" queue (non-candidate blocks unused since sweeping), otherwise new blocks are opened.
-//!
-//! Parallel marking of public heaps: edges are found through the pointer maps in the type table, without calling object code (the collector need not know these types).
-//! Work stealing and termination are as for the private heap ([`crate::mark`]): one deque per worker, batch stealing when empty, done when all are idle.
-//!
-//! Several heaps can be marked together ([`super::CrossHeap::collect_group`]): each queue item is "index of the heap in the group + object header address";
-//! edges into another heap of the group go to that heap (marked with its epoch) and are reported to `found` (to rebuild cross-heap registrations later); edges leaving the group are not followed.
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -30,20 +24,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::{Backoff, CachePadded};
 
-#[cfg(crossheap)]
-use crate::handle::{EDGE_KINDS, FAR_EDGE, HANDLE_EDGE, PTR_EDGE, WORD_EDGE, word_pointer};
 use crate::handle::{HandleInternal, RawSlot, RootTable, ScopeLocalInternal, SlotInternal, WordSlotInternal};
-#[cfg(crossheap)]
-use crate::heap::{Inner, Promoter};
-#[cfg(crossheap)]
-#[cfg(crossheap)]
-use crate::layout::PHeader;
-use crate::layout::{Block, Claim, Header, Pages, SOLO_BUDGET};
-#[cfg(crossheap)]
-use crate::shm::Region;
-#[cfg(crossheap)]
-use crate::shm::WINDOWS;
+use crate::layout::{Block, Claim, Header, SOLO_BUDGET};
+use crate::pages::Pages;
 use crate::sync::{SegVec, Team};
+use crate::types::Types;
 use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 
 /// A type that can live in the heap. Generate it with `#[derive(Trace)]`; do not write it by hand.
@@ -91,8 +76,8 @@ pub unsafe trait Ephemerons: Send + Sync {
 /// A key or value of an ephemeron entry: the data address of the heap object it references, if any.
 ///
 /// # Safety
-/// `data` returns the data address of a live object of the heap being collected (or of a cross-heap object), or None; `set_data` makes it reference `data` instead
-/// (the same object, moved). Objects of other private heaps must not be used.
+/// `data` returns the data address of a live object of the heap being collected, or None; `set_data` makes it reference `data` instead
+/// (the same object, moved). Objects of other heaps must not be used.
 pub unsafe trait WeakEdge {
     fn data(&self) -> Option<NonNull<u8>>;
 
@@ -196,14 +181,10 @@ pub struct Listing {
 }
 
 /// What a visit asks about an object's type instead of visiting its data.
-#[cfg(any(crossheap, debug_assertions))]
+#[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Question {
-    /// Is it shareable: shareable types answer with their type number in the cross-heap (see [`Header::new_shared`])
-    #[cfg(crossheap)]
-    Shareable,
     /// Has it no edges, as the slot that led to it says ([`Tracer::asks_leaf`])
-    #[cfg(debug_assertions)]
     Leaf,
 }
 
@@ -211,6 +192,8 @@ enum Question {
 /// during evacuation it also moves objects out of candidate blocks and rewrites edges to the new address.
 pub struct Tracer<'t> {
     work: &'t Worker<usize>,
+    /// The types of the heap traced
+    types: &'t Types,
     epoch: u32,
     /// Copy buffer during evacuation (present = relocating mode)
     copier: Option<&'t mut Copier>,
@@ -226,27 +209,9 @@ pub struct Tracer<'t> {
     log: Option<&'t Injector<usize>>,
     /// Collecting several heaps together ([`crate::Heap::collect_group`]): traced Fars report (target heap's root table, target header) here
     group: Option<&'t Injector<(usize, usize)>>,
-    /// Young collections promote shareable young objects into the cross-heap (private heaps with a cross-heap attached)
-    #[cfg(crossheap)]
-    promoter: Option<&'t Promoter<'t>>,
     /// Not visiting the object's data, only asking about its type
-    #[cfg(any(crossheap, debug_assertions))]
+    #[cfg(debug_assertions)]
     asking: Option<Question>,
-    /// The answer received
-    #[cfg(crossheap)]
-    answer: Option<u32>,
-    /// Relocating an object promoted into the cross-heap: its edges must not stay in the private heap
-    #[cfg(crossheap)]
-    in_shared: bool,
-    /// The owner collecting its cross-heap: traced edges into cross-heap objects (data addresses) are reported here as cross-heap roots
-    #[cfg(crossheap)]
-    crossing: Option<&'t Injector<usize>>,
-    /// Promoting: slots of cross-heap objects left pointing at private objects that cannot be promoted (addresses) are reported here
-    #[cfg(crossheap)]
-    pins: Option<&'t Injector<usize>>,
-    /// The kind of edge being forwarded: from a cross-heap object, the target of a slot may stay private (a pinned slot), the target of a raw pointer may not
-    #[cfg(crossheap)]
-    edge: EdgeKind,
     /// How ephemeron keys are treated
     ephemeral: Ephemeral,
     /// Ephemeron entries whose key was not reached yet (exact mode)
@@ -255,24 +220,8 @@ pub struct Tracer<'t> {
     reach: Reach,
 }
 
-/// See [`Tracer::edge`]
-#[cfg(crossheap)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EdgeKind {
-    Pointer,
-    Slot,
-}
-
-/// Marks a promoted object in the work queue (headers are granule aligned, so the lowest bit is free): the item is the old header, and the copy in the cross-heap is what gets relocated
-#[cfg(crossheap)]
-const PROMOTED_ITEM: usize = 1;
-
 impl Tracer<'_> {
     fn inc(&self, header: *const Header) {
-        #[cfg(crossheap)]
-        if Region::holds_fixed(header.addr()) {
-            return;
-        }
         if let Some(parity) = self.count {
             // SAFETY: header is a live object
             let h = unsafe { &*header };
@@ -287,10 +236,6 @@ impl Tracer<'_> {
     /// An edge (read only: concurrent marking, non-evacuating collections).
     pub fn edge<T: Trace>(&mut self, gc: ScopeLocal<'_, '_, T>) {
         if let Some(decs) = self.decs.as_deref_mut() {
-            #[cfg(crossheap)]
-            if Region::holds_fixed(gc.as_ptr().addr()) {
-                return;
-            }
             decs.push(gc.header().expose_provenance());
             return;
         }
@@ -310,18 +255,6 @@ impl Tracer<'_> {
         let new = self.forward(old, T::NO_EDGES);
         // SAFETY: new is the same object (or its moved header), with the same brand and type
         if core::ptr::eq(old, new) { gc } else { unsafe { ScopeLocal::from_data(Header::data(new).cast()) } }
-    }
-
-    /// The collector is asking whether the type is shareable (types from [`Header::new_shared`] answer, others do not).
-    #[cfg(crossheap)]
-    pub fn asking(&self) -> bool {
-        self.asking == Some(Question::Shareable)
-    }
-
-    /// Answer: the type is `T` (shareable).
-    #[cfg(crossheap)]
-    pub fn answer<T: crate::Shared>(&mut self) {
-        self.answer = self.promoter.map(Promoter::type_of::<T>);
     }
 
     /// This trace belongs to a young collection. In a young collection every old object (one that survived any earlier collection, however many young collections ago)
@@ -381,10 +314,6 @@ impl Tracer<'_> {
         }
         if let (Some(parity), Some(data)) = (self.count, data) {
             let header = Header::of(data.as_ptr());
-            #[cfg(crossheap)]
-            if Region::holds_fixed(header.addr()) {
-                return;
-            }
             // SAFETY: a live object of this heap (WeakEdge)
             unsafe { &*header }.rc_stick_once(parity);
         }
@@ -401,10 +330,6 @@ impl Tracer<'_> {
         }
         let Some(data) = data else { return Key::Alive(None) };
         let header = Header::of(data.as_ptr());
-        #[cfg(crossheap)]
-        if self.crossed(header) {
-            return Key::Alive(None);
-        }
         let now = match self.ephemeral {
             // An ordinary edge; a read-only trace never moves (no evacuation in those collections, and a key marked in place stays where it is)
             Ephemeral::Strong if relocate => self.forward(header, false),
@@ -425,76 +350,19 @@ impl Tracer<'_> {
     }
 }
 
-#[cfg(crossheap)]
-impl Tracer<'_> {
-    /// Met a cross-heap object (`header` is computed as for a private header and used only to recognize the address): the private heap leaves it alone; when the owner collects both it is reported as a root.
-    fn crossed(&self, header: *const Header) -> bool {
-        if !Region::holds_fixed(header.addr()) {
-            return false;
-        }
-        if let Some(c) = self.crossing {
-            c.push(Header::data(header).addr());
-        }
-        true
-    }
-
-    /// The object's type number in the cross-heap when its type is shareable.
-    fn shareable(&mut self, header: *const Header) -> Option<u32> {
-        self.asking = Some(Question::Shareable);
-        // SAFETY: header is a live object; visit does not touch the data when asked for the type
-        unsafe { Header::visit(header, self) };
-        self.asking = None;
-        self.answer.take()
-    }
-
-    /// After forwarding a slot's target: a slot of a cross-heap object still pointing at a private object is pinned (reported to the owner, which keeps the target alive and in place).
-    fn pin(&self, raw: &RawSlot) {
-        if let Some(pins) = self.pins
-            && raw.current().is_some()
-            && Region::holds_fixed((&raw const *raw).addr())
-        {
-            pins.push((&raw const *raw).expose_provenance());
-        }
-    }
-
-    /// A shareable young object in a young collection: promote it into the cross-heap and return its new location (computed as a private header, see [`Promoter::copy`]).
-    fn promote(&mut self, header: *const Header, no_edges: bool) -> Option<*const Header> {
-        let p = self.promoter?;
-        // SAFETY: header is a live object
-        let h = unsafe { &*header };
-        if h.is_marked(self.epoch) || !(h.is_large() || Block::containing(header.cast()).is_evacuating()) {
-            return None;
-        }
-        let ty = self.shareable(header)?;
-        Some(match h.claim() {
-            Claim::Moved(to) => to,
-            Claim::Mine => {
-                // SAFETY: this thread claimed it; the type number is its own answer
-                let to = Header::of(unsafe { p.copy(header, ty) });
-                // SAFETY: as above
-                unsafe { Header::forward(header, to) };
-                if !no_edges {
-                    self.work.push(header.expose_provenance() | PROMOTED_ITEM);
-                }
-                to
-            }
-        })
-    }
-}
-
 /// Operations for this crate only: the trait lives in a private module and is not exported, so it is unreachable outside the crate.
 pub trait TracerInternal<'t> {
-    fn new(work: &'t Worker<usize>, epoch: u32, copier: Option<&'t mut Copier>) -> Self;
+    fn new(work: &'t Worker<usize>, types: &'t Types, epoch: u32, copier: Option<&'t mut Copier>) -> Self;
 
     /// Counting mode: every edge scanned increments its target (seeds — roots and the remembered set — go straight through visit, uncounted).
     /// `exclusive`: only this thread changes counts.
     fn counting(self, parity: Option<bool>, exclusive: bool) -> Self;
 
     /// Release mode: when visiting a dead object, put the target of each edge (for slots, the last counted value) into `decs`.
-    fn releasing(work: &'t Worker<usize>, decs: &'t mut Vec<usize>) -> Self;
+    fn releasing(work: &'t Worker<usize>, types: &'t Types, decs: &'t mut Vec<usize>) -> Self;
 
     /// Snapshot mode: note the type and the edges of the object visited in `listing`
-    fn listing(work: &'t Worker<usize>, listing: &'t mut Listing) -> Self;
+    fn listing(work: &'t Worker<usize>, types: &'t Types, listing: &'t mut Listing) -> Self;
     /// Note the type of the object being visited, in snapshot mode.
     fn is_a<T>(&mut self);
     /// Concurrent marking: the count logging queue (see [`Tracer::log`]).
@@ -535,20 +403,6 @@ pub trait TracerInternal<'t> {
 }
 
 impl Tracer<'_> {
-    /// [`TracerInternal::forward`] for the target of a slot: from a cross-heap object it may stay private (pinned) instead of failing.
-    fn forward_slot(&mut self, header: *const Header, no_edges: bool) -> *const Header {
-        #[cfg(crossheap)]
-        let was = core::mem::replace(&mut self.edge, EdgeKind::Slot);
-        let to = self.forward(header, no_edges);
-        #[cfg(crossheap)]
-        {
-            self.edge = was;
-        }
-        to
-    }
-}
-
-impl Tracer<'_> {
     /// `header` is not going to be visited, since the slot that led here is of a type with `NO_EDGES`: with debug assertions, checks that it is true of the object's own type too.
     #[cfg_attr(not(debug_assertions), expect(clippy::unused_self, reason = "checks nothing without debug assertions"))]
     fn expect_leaf(&mut self, header: *const Header) {
@@ -556,7 +410,7 @@ impl Tracer<'_> {
         {
             self.asking = Some(Question::Leaf);
             // SAFETY: the object is alive, and its data is not touched when only its type is asked about
-            unsafe { Header::visit(header, self) };
+            unsafe { Header::visit(header, self.types, self) };
             self.asking = None;
         }
         #[cfg(not(debug_assertions))]
@@ -573,9 +427,10 @@ impl Tracer<'_> {
 }
 
 impl<'t> TracerInternal<'t> for Tracer<'t> {
-    fn new(work: &'t Worker<usize>, epoch: u32, copier: Option<&'t mut Copier>) -> Self {
+    fn new(work: &'t Worker<usize>, types: &'t Types, epoch: u32, copier: Option<&'t mut Copier>) -> Self {
         Self {
             work,
+            types,
             epoch,
             copier,
             count: None,
@@ -584,20 +439,8 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             exclusive: false,
             log: None,
             group: None,
-            #[cfg(crossheap)]
-            promoter: None,
-            #[cfg(any(crossheap, debug_assertions))]
+            #[cfg(debug_assertions)]
             asking: None,
-            #[cfg(crossheap)]
-            answer: None,
-            #[cfg(crossheap)]
-            in_shared: false,
-            #[cfg(crossheap)]
-            crossing: None,
-            #[cfg(crossheap)]
-            pins: None,
-            #[cfg(crossheap)]
-            edge: EdgeKind::Pointer,
             ephemeral: Ephemeral::Strong,
             pending: Vec::new(),
             reach: Reach::All,
@@ -610,14 +453,14 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
         self
     }
 
-    fn releasing(work: &'t Worker<usize>, decs: &'t mut Vec<usize>) -> Self {
-        let mut t = Self::new(work, 0, None);
+    fn releasing(work: &'t Worker<usize>, types: &'t Types, decs: &'t mut Vec<usize>) -> Self {
+        let mut t = Self::new(work, types, 0, None);
         t.decs = Some(decs);
         t
     }
 
-    fn listing(work: &'t Worker<usize>, listing: &'t mut Listing) -> Self {
-        let mut t = Self::new(work, 0, None);
+    fn listing(work: &'t Worker<usize>, types: &'t Types, listing: &'t mut Listing) -> Self {
+        let mut t = Self::new(work, types, 0, None);
         t.listing = Some(listing);
         t
     }
@@ -657,10 +500,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 
     fn raw(&mut self, raw: &RawSlot, no_edges: bool) {
-        #[cfg(crossheap)]
-        if let Some(p) = raw.cross() {
-            self.crossed(Header::of(p));
-        }
         if let Some(decs) = self.decs.as_deref_mut() {
             if let Some(h) = raw.counted() {
                 decs.push(h.expose_provenance());
@@ -689,24 +528,16 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             raw.promote();
             if let Some(h) = raw.current() {
                 self.visit(h, no_edges);
-                #[cfg(crossheap)]
-                self.pin(raw);
             }
         }
     }
 
     fn raw_mut(&mut self, raw: &RawSlot, no_edges: bool) {
-        #[cfg(crossheap)]
-        if let Some(p) = raw.cross() {
-            self.crossed(Header::of(p));
-        }
         if let Some(old) = raw.current() {
-            let new = self.forward_slot(old, no_edges);
+            let new = self.forward(old, no_edges);
             if !core::ptr::eq(old, new) {
                 raw.relocate(new);
             }
-            #[cfg(crossheap)]
-            self.pin(raw);
         }
         if self.count.is_none() {
             raw.promote();
@@ -722,16 +553,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 
     fn forward(&mut self, header: *const Header, no_edges: bool) -> *const Header {
-        #[cfg(crossheap)]
-        {
-            if self.crossed(header) {
-                return header;
-            }
-            if let Some(to) = self.promote(header, no_edges) {
-                return to;
-            }
-            assert!(!self.in_shared || self.edge == EdgeKind::Slot, "a shareable object points through a raw pointer at a private object that cannot be promoted (a non-shareable type, an old object, or one pointed to directly from another heap)");
-        }
         // SAFETY: header comes from this heap's ScopeLocal / roots, the object is alive
         let h = unsafe { &*header };
         // Objects already marked in place this round are not moved (young objects pointed to directly from old objects or from another heap are marked in place first during young evacuation)
@@ -761,10 +582,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 
     fn visit(&mut self, header: *const Header, no_edges: bool) {
-        #[cfg(crossheap)]
-        if self.crossed(header) {
-            return;
-        }
         if let Some(listing) = self.listing.as_deref_mut() {
             listing.holds.push(header);
             return;
@@ -785,20 +602,9 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     }
 
     fn scan(&mut self, item: usize) {
-        #[cfg(crossheap)]
-        if item & PROMOTED_ITEM != 0 {
-            let old = core::ptr::with_exposed_provenance::<Header>(item & !PROMOTED_ITEM);
-            // SAFETY: an old header pushed during promotion, with the forwarding address written; the old data is freed only by sweeping, so its visit function is still there
-            let to = unsafe { &*old }.forwardee();
-            self.in_shared = true;
-            // SAFETY: the cross-heap copy is the same type, just copied, and taken out by this thread only (exclusive)
-            unsafe { Header::visit_data(old, Header::data(to), self) };
-            self.in_shared = false;
-            return;
-        }
         let header = core::ptr::with_exposed_provenance::<Header>(item);
         // SAFETY: the queue holds only live objects marked this round; in relocating mode each is taken out by one thread only (exclusive)
-        unsafe { Header::visit(header, self) };
+        unsafe { Header::visit(header, self.types, self) };
     }
 }
 
@@ -838,8 +644,6 @@ unsafe impl Trace for WordSlot<'_, '_> {
 // SAFETY: the handle's target is an edge; the handle itself never changes
 unsafe impl<T: Trace> Trace for Handle<'_, '_, T> {
     fn trace(&self, t: &mut Tracer<'_>) {
-        #[cfg(crossheap)]
-        assert!(!t.in_shared || Region::holds_fixed(HandleInternal::entry_addr(*self)), "a cross-heap object holds a handle from the private handle table (allocate the handle object with Scope::alloc_shared_handle)");
         t.handle(HandleInternal::header(*self), T::NO_EDGES);
     }
 
@@ -987,7 +791,7 @@ tuple!(A B C D E);
 tuple!(A B C D E F);
 
 /// A crew of marking workers: each worker id has a local deque (popping its own LIFO); roots and values recorded by the write barrier go to the shared grey queue;
-/// when its own queue is empty a worker steals in batches (`steal_batch_and_pop`, taking half of another queue at once). Private and public heap marking both use it; only "scan one item" differs.
+/// when its own queue is empty a worker steals in batches (`steal_batch_and_pop`, taking half of another queue at once).
 ///
 /// Termination: a worker whose own queue is empty and that cannot steal increments the idle count, then keeps stealing with backoff; when the idle count equals the number of workers,
 /// all queues are empty and nobody is still tracing (tracing workers are not counted idle), so marking is done. A worker that steals something decrements first and then works;
@@ -1114,6 +918,8 @@ impl<'g> Crew<'g> {
 
 pub struct Marking<'g> {
     crew: Crew<'g>,
+    /// The types of the heap marked
+    types: &'g Types,
     epoch: u32,
     /// Evacuating collections: one copy buffer per worker id (empty = no evacuation)
     copiers: Vec<CachePadded<UnsafeCell<Option<Copier>>>>,
@@ -1129,18 +935,6 @@ pub struct Marking<'g> {
     slots: &'g [usize],
     /// Young evacuation: worker 0 moves the objects of these handle entries like roots (the entries themselves are rewritten after marking)
     handles: Option<&'g RootTable>,
-    /// Shareable young objects are promoted into this cross-heap
-    #[cfg(crossheap)]
-    promote: Option<&'g Inner>,
-    /// Edges into the cross-heap are reported here
-    #[cfg(crossheap)]
-    crossing: Option<&'g Injector<usize>>,
-    /// Promoting: cross-heap slots left pointing at private objects are reported here
-    #[cfg(crossheap)]
-    pins: Option<&'g Injector<usize>>,
-    /// Promoting: objects of cross-heap handle entries not yet promoted; worker 0 forwards them like roots
-    #[cfg(crossheap)]
-    handle_roots: &'g [*const Header],
     /// How ephemeron keys are treated
     ephemeral: Ephemeral,
     /// What this marking covers (see [`Tracer::young`])
@@ -1153,29 +947,8 @@ pub struct Marking<'g> {
 unsafe impl Sync for Marking<'_> {}
 
 impl<'g> Marking<'g> {
-    pub fn new(workers: usize, epoch: u32, grey: &'g Injector<usize>) -> Self {
-        Self {
-            crew: Crew::new(workers, grey),
-            epoch,
-            copiers: Vec::new(),
-            roots: None,
-            count: None,
-            log: None,
-            group: None,
-            slots: &[],
-            handles: None,
-            #[cfg(crossheap)]
-            promote: None,
-            #[cfg(crossheap)]
-            crossing: None,
-            #[cfg(crossheap)]
-            pins: None,
-            #[cfg(crossheap)]
-            handle_roots: &[],
-            ephemeral: Ephemeral::Strong,
-            reach: Reach::All,
-            pending: (0..workers).map(|_| CachePadded::new(UnsafeCell::new(Vec::new()))).collect(),
-        }
+    pub fn new(workers: usize, types: &'g Types, epoch: u32, grey: &'g Injector<usize>) -> Self {
+        Self { crew: Crew::new(workers, grey), types, epoch, copiers: Vec::new(), roots: None, count: None, log: None, group: None, slots: &[], handles: None, ephemeral: Ephemeral::Strong, reach: Reach::All, pending: (0..workers).map(|_| CachePadded::new(UnsafeCell::new(Vec::new()))).collect() }
     }
 
     /// Ephemeron keys are weak (stop-the-world full and young collections): after marking, a fixpoint resolves the entries left pending ([`Marking::run`]).
@@ -1188,28 +961,6 @@ impl<'g> Marking<'g> {
     /// A young collection: reported to traced objects by [`Tracer::young`].
     pub fn young(mut self) -> Self {
         self.reach = Reach::Young;
-        self
-    }
-
-    /// Objects of cross-heap handle entries still private: roots of this young collection, forwarded (promoted) like the handle table's entries.
-    #[cfg(crossheap)]
-    pub fn handle_roots(mut self, roots: &'g [*const Header]) -> Self {
-        self.handle_roots = roots;
-        self
-    }
-
-    /// During young evacuation, promote shareable young objects into `cross`; slots of cross-heap objects left pointing at private objects go to `pins`.
-    #[cfg(crossheap)]
-    pub fn promoting(mut self, cross: Option<&'g Inner>, pins: &'g Injector<usize>) -> Self {
-        self.promote = cross;
-        self.pins = Some(pins);
-        self
-    }
-
-    /// Report traced edges into cross-heap objects to `crossing`.
-    #[cfg(crossheap)]
-    pub fn crossing(mut self, crossing: Option<&'g Injector<usize>>) -> Self {
-        self.crossing = crossing;
         self
     }
 
@@ -1252,9 +1003,9 @@ impl<'g> Marking<'g> {
     }
 
     /// Mark the roots (writing line marks too) and put the ones needing tracing on the grey queue.
-    pub fn seed(grey: &Injector<usize>, roots: &[*const Header], epoch: u32) {
+    pub fn seed(types: &Types, grey: &Injector<usize>, roots: &[*const Header], epoch: u32) {
         let seed = Worker::new_lifo();
-        let mut t = Tracer::new(&seed, epoch, None);
+        let mut t = Tracer::new(&seed, types, epoch, None);
         for &root in roots {
             t.visit(root, false);
         }
@@ -1264,9 +1015,9 @@ impl<'g> Marking<'g> {
     }
 
     /// Young collections: the objects currently referenced by the remembered slots (addresses) act as roots (young ones are marked and greyed; old ones stop the trace).
-    pub fn seed_slots(grey: &Injector<usize>, slots: &[usize], epoch: u32) {
+    pub fn seed_slots(types: &Types, grey: &Injector<usize>, slots: &[usize], epoch: u32) {
         let seed = Worker::new_lifo();
-        let mut t = Tracer::new(&seed, epoch, None);
+        let mut t = Tracer::new(&seed, types, epoch, None);
         for &slot in slots {
             // SAFETY: the slot lives in the object written to; that object was reachable when written and is not freed before this collection (see Scope::written)
             let slot = unsafe { &*core::ptr::with_exposed_provenance::<RawSlot>(slot) };
@@ -1292,12 +1043,7 @@ impl<'g> Marking<'g> {
     /// One marking round. `again`: a later round of the same collection (the roots were relocated by the first).
     fn round(&self, team: &Team<'_>, again: bool) {
         self.crew.reset();
-        // Cross-heap promotion and crossing reports keep their own per-worker state: those collections keep the plain parallel round
-        #[cfg(crossheap)]
-        let plain = self.promote.is_some() || self.crossing.is_some() || self.pins.is_some();
-        #[cfg(not(crossheap))]
-        let plain = false;
-        let alone = self.crew.len() > 1 && !plain;
+        let alone = self.crew.len() > 1;
         if alone && self.solo(again) {
             return;
         }
@@ -1328,7 +1074,7 @@ impl<'g> Marking<'g> {
             // SAFETY: worker id 0's copy buffer, on the calling thread, between rounds
             let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
             let found = {
-                let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
+                let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
                 t.ephemeral = self.ephemeral;
                 t.reach = self.reach;
                 for p in live {
@@ -1372,7 +1118,7 @@ impl<'g> Marking<'g> {
         let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
         let done = {
             // Counting as in the parallel round (atomic increments): the info word is shared with other bits
-            let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
+            let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
             t.ephemeral = self.ephemeral;
             t.reach = self.reach;
             if !again {
@@ -1391,19 +1137,11 @@ impl<'g> Marking<'g> {
         let local = self.crew.take(me);
         // SAFETY: copy buffers are also taken once per worker id per round, only on that worker's thread
         let mut copier = self.copiers.get(me).and_then(|c| unsafe { (*c.get()).take() });
-        #[cfg(crossheap)]
-        let promoter = self.promote.map(Promoter::new);
         {
             // With a single worker nobody else changes counts (mutators do not touch counts, and the decrement queue is empty now)
-            let mut t = Tracer::new(&local, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log).grouping(self.group);
+            let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log).grouping(self.group);
             t.ephemeral = self.ephemeral;
             t.reach = self.reach;
-            #[cfg(crossheap)]
-            {
-                t.promoter = promoter.as_ref();
-                t.crossing = self.crossing;
-                t.pins = self.pins;
-            }
             if me == 0 && !rooted {
                 self.relocate_roots(&mut t);
             }
@@ -1422,29 +1160,14 @@ impl<'g> Marking<'g> {
                     t.forward(entry, false);
                 }
             }
-            #[cfg(crossheap)]
-            for &h in self.handle_roots {
-                t.forward(h, false);
-            }
             for &slot in self.slots {
                 // SAFETY: the slot lives in the old object written to and is not freed before this collection (see Scope::written); no mutator writes it during the pause
                 let slot = unsafe { &*core::ptr::with_exposed_provenance::<RawSlot>(slot) };
                 if let Some(old) = slot.current() {
-                    // A remembered slot inside a cross-heap object ends up pointing into the cross-heap, or pinned when its target cannot be promoted
-                    #[cfg(crossheap)]
-                    {
-                        t.in_shared = Region::holds_fixed((&raw const *slot).addr());
-                    }
-                    let new = t.forward_slot(old, false);
-                    #[cfg(crossheap)]
-                    {
-                        t.in_shared = false;
-                    }
+                    let new = t.forward(old, false);
                     if !core::ptr::eq(old, new) {
                         slot.relocate(new);
                     }
-                    #[cfg(crossheap)]
-                    t.pin(slot);
                 }
             }
         }
@@ -1546,126 +1269,5 @@ impl Copier {
         self.line = Block::FIRST_LINE;
         self.cursor = null_mut();
         self.limit = null_mut();
-    }
-}
-
-/// The queue item's "index in the group" sits in the high bits (addresses use only the low 48 bits)
-#[cfg(crossheap)]
-const MEMBER_SHIFT: u32 = 56;
-/// The address part of a queue item
-#[cfg(crossheap)]
-const ADDR_MASK: usize = (1 << MEMBER_SHIFT) - 1;
-
-/// One heap of the group: the heap and its epoch this round.
-#[cfg(crossheap)]
-pub struct Member<'h> {
-    pub heap: &'h Inner,
-    pub epoch: u32,
-}
-
-#[cfg(crossheap)]
-pub struct Marker<'h> {
-    members: &'h [Member<'h>],
-    /// Heap number → index in the group (None when not in the group)
-    by_heap: [Option<usize>; WINDOWS],
-    /// In a group collection: cross-heap edges found inside the group (index of the source, public offset of the target)
-    found: Option<&'h Injector<(usize, u64)>>,
-    /// Slots (addresses) holding a pointer outside the region (a private heap object) are reported here
-    private: Option<&'h Injector<usize>>,
-    crew: Crew<'h>,
-}
-
-#[cfg(crossheap)]
-impl<'h> Marker<'h> {
-    /// `grey`: the roots go here (empty; only this crew uses it during marking).
-    pub fn new(members: &'h [Member<'h>], found: Option<&'h Injector<(usize, u64)>>, grey: &'h Injector<usize>, workers: usize) -> Self {
-        let mut by_heap = [None; WINDOWS];
-        for (m, member) in members.iter().enumerate() {
-            by_heap[member.heap.index()] = Some(m);
-        }
-        Self { members, by_heap, found, private: None, crew: Crew::new(workers, grey) }
-    }
-
-    /// Report slots pointing at private heap objects to `private`.
-    pub fn reporting_private(mut self, private: Option<&'h Injector<usize>>) -> Self {
-        self.private = private;
-        self
-    }
-
-    /// Mark from `roots` (index in the group, object header address) until every worker is idle.
-    pub fn run(&self, team: &Team<'_>, roots: &[(usize, usize)]) {
-        for &(m, header) in roots {
-            self.visit(m, header, |item| self.crew.grey.push(item));
-        }
-        team.run(|me| {
-            let local = self.crew.take(me);
-            self.crew.drain(me, &local, |item| self.scan(item, &local));
-        });
-    }
-
-    /// Mark an object of heap `m` in the group (and the lines it spans); when it is first seen this round and has edges, hand its queue item to `push`.
-    fn visit(&self, m: usize, header: usize, push: impl FnOnce(usize)) {
-        let member = &self.members[m];
-        let h = core::ptr::with_exposed_provenance::<PHeader>(header);
-        // SAFETY: from an entry or a pointer slot of a live object, so the object is alive
-        let (core, ty) = unsafe { (&(*h).core, (*h).ty) };
-        if !core.mark(member.epoch) {
-            return;
-        }
-        if !core.is_large() {
-            Block::containing(h.cast()).mark_lines(h.cast(), core.bytes(), member.epoch);
-        }
-        if member.heap.has_edges(ty) {
-            push(header | m << MEMBER_SHIFT);
-        }
-    }
-
-    /// Trace an object: every slot in the pointer map that points into a heap of the group is marked (edges into another heap are reported to `found`); heaps outside the group are kept by their own entries.
-    fn scan(&self, item: usize, local: &Worker<usize>) {
-        let (m, header) = (item >> MEMBER_SHIFT, item & ADDR_MASK);
-        let source = self.members[m].heap;
-        let h = core::ptr::with_exposed_provenance::<PHeader>(header);
-        // SAFETY: the queue holds only live objects marked this round
-        let ty = unsafe { (*h).ty };
-        let data = PHeader::data(h);
-        for &edge in source.edges(ty) {
-            let (far, off) = (edge & FAR_EDGE != 0, (edge & !EDGE_KINDS) as usize);
-            // SAFETY: every offset in the pointer map is the position of a pointer slot (one AtomicU64) in this type
-            let raw = unsafe { &*data.add(off).cast::<AtomicU64>() }.load(Ordering::Acquire);
-            // Edges storing absolute addresses become public offsets (addresses outside the region, private heap objects, are not handled here)
-            let absolute = match edge & (WORD_EDGE | PTR_EDGE | HANDLE_EDGE) {
-                HANDLE_EDGE => Some(source.handle_target(raw)),
-                WORD_EDGE => Some(word_pointer(raw).map_or(0, <*mut u8>::addr)).inspect(|&addr| {
-                    if addr != 0
-                        && !Region::holds_fixed(addr)
-                        && let Some(private) = self.private
-                    {
-                        private.push(data.addr() + off);
-                    }
-                }),
-                PTR_EDGE => usize::try_from(raw).ok(),
-                _ => None,
-            };
-            let v = match absolute {
-                Some(addr) => source.offset_of(addr).unwrap_or(0),
-                None => raw,
-            };
-            if v == 0 {
-                continue;
-            }
-            let Some(t) = Inner::heap_of(v).and_then(|k| self.by_heap[k]) else { continue };
-            // The heap pointed to has died and its number was reused by this new heap of the group: not its object, do not follow
-            // SAFETY: a cross-heap slot is a CrossHeapRef (repr(C): the offset is followed by the target heap's identity, also one AtomicU64)
-            if far && unsafe { &*data.add(off + size_of::<AtomicU64>()).cast::<AtomicU64>() }.load(Ordering::Acquire) != self.members[t].heap.incarnation() {
-                continue;
-            }
-            if t != m
-                && let Some(found) = self.found
-            {
-                found.push((m, v));
-            }
-            let target = self.members[t].heap;
-            self.visit(t, PHeader::of(target.ptr(v)).expose_provenance(), |x| local.push(x));
-        }
     }
 }

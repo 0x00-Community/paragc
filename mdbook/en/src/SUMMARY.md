@@ -38,16 +38,6 @@
 
 - [Far references and group collection](far.md)
 
-# Cross-heap (Linux, feature `crossheap`)
-
-- [Overview](crossheap.md)
-- [Sharing a JS object, step by step](walkthrough.md)
-- [Address space and file layout](crossheap-layout.md)
-- [Objects, types and pointer maps](crossheap-objects.md)
-- [Processes, crashes and lifetime](crossheap-processes.md)
-- [Weak references, signatures and the mailbox](crossheap-weak.md)
-- [Promotion: a cross-heap as the old generation](promotion.md)
-
 # Quality and roadmap
 
 - [Testing and Miri](testing.md)

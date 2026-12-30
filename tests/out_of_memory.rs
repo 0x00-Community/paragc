@@ -34,13 +34,6 @@ fn a_large_object_is_refused() {
     });
 }
 
-#[cfg(feature = "crossheap")]
-fn address_space_for_cross_heaps_is_refused() {
-    let refused = [paragc::CrossHeapSpace::reserve(), paragc::CrossHeapSpace::reserve_fixed()].map(|space| space.err().expect("the region is larger than the room").kind());
-    assert_eq!(refused, [std::io::ErrorKind::OutOfMemory; 2]);
-    a_large_object_is_refused();
-}
-
 #[derive(Trace)]
 struct Link<'heap, 'scope>(Slot<'heap, 'scope, Link<'heap, 'scope>>);
 
@@ -108,10 +101,4 @@ fn large_objects() {
 #[test]
 fn collector_threads_the_system_refuses() {
     limited("collector_threads_the_system_refuses", threads_are_refused);
-}
-
-#[cfg(feature = "crossheap")]
-#[test]
-fn cross_heap_space() {
-    limited("cross_heap_space", address_space_for_cross_heaps_is_refused);
 }
