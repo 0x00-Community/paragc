@@ -15,7 +15,7 @@
 | 0.7.2 | collection threshold: `Heap::set_collect_threshold`, `Heap::on_collect_needed` (called once per round when a collection is due, armed again by every collection), `Heap::request_collect` / `Scope::request_collect` for a manual trigger; `collect_if_needed` uses the same threshold |
 | 0.7.3 | cross-heap for j8's plain objects: `Shared::shareable` (per-object promotion) with pinned slots for edges to private objects that stay behind; `Scope::alloc_shared_handle` (handle entries in the cross-heap, `Handle` / `HandleSlot` are `Shared`); `alloc_handle_tail` / `alloc_shared_handle_tail`; `Heap::attach_cross_heap` takes over a persisted cross-heap whose owner is gone |
 | 0.8.0 | storage units in place of the byte limit (an API break): `Heap::su_current`, `Heap::effective`, `Heap::watch_su` / `Heap::set_su_level` / `Heap::unwatch_su`; `Heap::set_limit`, `Heap::on_limit` and `Scope::set_limit` are gone ([how to move](storage-units.md#coming-from-set_limit)) |
-| not released yet | a heap is one `Segment`, which can be a file: `Heap::dump`, `Heap::save`, `Heap::open`; numbers for types in object headers, which are 16 bytes now; `Fat`, a pointer from outside the heap. Gone: cross-heaps and everything of the `crossheap` feature, `Far` and group collections, notification of cleared weak references |
+| 0.9.0 | a heap is one `Segment`, which can be a file: `Heap::dump`, `Heap::save`, `Heap::open`; numbers for types in object headers, which are 16 bytes now; `Fat`, a pointer from outside the heap. Gone: cross-heaps and everything of the `crossheap` feature, `Far` and group collections, notification of cleared weak references |
 
 ## Next
 
