@@ -37,6 +37,7 @@ use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sweeper};
 use crate::sync::{Bell, Panics, Pool, SegVec, drain};
+use crate::types::TypeInfo;
 use crate::{ScopeLocal, Trace};
 
 pub struct Heap<'heap> {
@@ -380,7 +381,6 @@ impl<'heap> Heap<'heap> {
         f(&mut s)
     }
 
-    #[expect(clippy::unnecessary_box_returns, reason = "`spare` keeps it as a raw pointer")]
     fn take_tlab(&self) -> Box<Tlab> {
         let spare = self.spare.swap(null_mut(), Ordering::AcqRel);
         if spare.is_null() {
@@ -1232,11 +1232,13 @@ pub struct Tlab {
     /// instead of one atomic RMW per object. Between two collections the block belongs to this buffer only; start bits are read only during pauses (when every scope has ended and written them),
     /// and concurrent release by reference counting only clears other (old objects') bits, so writing late does no harm
     starts: Cell<(*const AtomicU64, u64)>,
+    /// The type of the last object and what its header says of it: the next is most likely of the same
+    last: Cell<(*const TypeInfo, u64)>,
 }
 
 impl Default for Tlab {
     fn default() -> Self {
-        Self { owner: Cell::default(), main: Bump::default(), overflow: Bump::default(), starts: Cell::new((core::ptr::null(), 0)) }
+        Self { owner: Cell::default(), main: Bump::default(), overflow: Bump::default(), starts: Cell::new((core::ptr::null(), 0)), last: Cell::new((core::ptr::null(), 0)) }
     }
 }
 
@@ -1250,6 +1252,18 @@ impl Tlab {
         if self.owner.get() != owner {
             *self = Self { owner: Cell::new(owner), ..Self::default() };
         }
+    }
+
+    /// [`Header::what`], without looking in the table when the type is that of the last object.
+    #[inline]
+    fn what(&self, pages: &Pages, info: &'static TypeInfo) -> u64 {
+        let (last, what) = self.last.get();
+        if core::ptr::eq(last, info) {
+            return what;
+        }
+        let what = Header::what(&pages.types, info);
+        self.last.set((info, what));
+        what
     }
 
     /// Record that an object starts at `p` (see [`Tlab::starts`]).
@@ -1596,35 +1610,33 @@ impl<'heap> Scope<'heap, '_> {
         let bytes = AllocError::checked(HEADER + size_of::<T>(), tail)?;
         let large = bytes > LARGE;
         let bytes = if large { Header::large_bytes(bytes) } else { bytes };
-        let (p, run) = if large {
-            let p = self.heap().pages.take_run(bytes).ok_or(AllocError::OutOfMemory { bytes })?;
-            (p.as_ptr(), Some(p.cast::<Header>()))
-        } else {
-            (self.alloc_small(bytes), None)
-        };
+        let p = if large { self.heap().pages.take_run(bytes).ok_or(AllocError::OutOfMemory { bytes })?.as_ptr() } else { self.alloc_small(bytes) };
         // Normally: young (mark 0 ≠ the last completed epoch; it lives in a block swept before being handed out, or a new one, so the sweep in progress never touches it).
         // During concurrent marking: black allocation (marked with this round right away, together with its lines)
-        let marking = self.marking.get();
-        let mark = marking.map_or(YOUNG, NonZeroU32::get);
-        if marking.is_some() {
-            if !large {
-                Block::containing(p).mark_lines(p, bytes, mark);
-            }
-            // Marking never scans black objects: record them so their edges are counted at the end (reference counting)
-            self.heap().black.push(p.expose_provenance());
-        }
+        let mark = self.marking.get().map_or(YOUNG, |epoch| self.black(p, bytes, epoch));
         // SAFETY: p is new memory of bytes bytes, granule aligned, owned by this allocation
         unsafe {
-            p.cast::<Header>().write(Header::new::<T>(&self.heap().pages.types, bytes, large, mark));
+            p.cast::<Header>().write(Header::new(self.tlab().what(&self.heap().pages, TypeInfo::of::<T>()), bytes, large, mark));
             let data = Header::data(p.cast()).cast::<T>();
             data.write(value);
             // Registered once header and value are written, before the tail: if `fill` panics, sweeping still frees the object (its tail is plain data)
-            if let Some(p) = run {
-                self.heap().publish_large(p, bytes);
+            if large {
+                self.heap().publish_large(NonNull::new_unchecked(p.cast()), bytes);
             }
             fill(core::slice::from_raw_parts_mut(data.add(1).cast::<MaybeUninit<u8>>(), tail));
             Ok(ScopeLocal::from_data(data))
         }
+    }
+
+    /// A new object at `p` during concurrent marking; returns its mark. Not part of the way every allocation takes, which has to stay short enough to be inlined where its sizes are constants.
+    #[cold]
+    fn black(&self, p: *mut u8, bytes: usize, epoch: NonZeroU32) -> u32 {
+        if bytes <= LARGE {
+            Block::containing(p).mark_lines(p, bytes, epoch.get());
+        }
+        // Marking never scans black objects: record them so their edges are counted at the end (reference counting)
+        self.heap().black.push(p.expose_provenance());
+        epoch.get()
     }
 
     fn alloc_small(&self, bytes: usize) -> *mut u8 {

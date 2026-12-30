@@ -15,19 +15,14 @@ assert_eq!(heap.scope(|m| m.scope_in(&root).value), 1);   // the object is the s
 
 The `ScopeGlobal` still finds the object and the value is unchanged. Only the address moved.
 
-## The life of one object
-
-<div class="dg"><div class="dg-cap">One object, four addresses</div><div class="flow"><div class="step"><h5>Allocated</h5><span class="addr k5">0x7f3a_1c40_1040</span><p>young, in a block the thread bump-allocates into; mark = 0</p></div><div class="arrow">→</div><div class="step"><h5>Young collection</h5><span class="addr k2">0x7f3a_1c48_8a10</span><p>it survived, so it is copied into a compact block and becomes old</p></div><div class="arrow">→</div><div class="step"><h5>Full collection</h5><span class="addr k3">0x7f3a_1c5c_c230</span><p>its block became sparse, so evacuation copies it out</p></div><div class="arrow">→</div><div class="step"><h5>Promoted</h5><span class="addr k1">0x4008_0004_2a18</span><p>a cross-heap is attached and the type is shareable: copied into shared memory, where it never moves again</p></div></div></div>
-
 ## When paragc moves objects
 
 | Event | What moves | Setting |
 | --- | --- | --- |
-| young collection | young survivors | `SkipRemembered` (default): all except those an old object or another heap's `Far` points at directly · `Full`: all · `Off`: none |
+| young collection | young survivors | `SkipRemembered` (default): all except those an old object points at directly · `Full`: all · `Off`: none |
 | stop-the-world full collection | live objects in sparse blocks (under half live) | always on |
-| young collection with a cross-heap attached | shareable survivors, into the cross-heap | `alloc_shared` types only |
 
-Never moved: anything inside a scope that does not collect; anything during concurrent marking or group collections; large objects (over 16 KiB); targets of `Far`; objects already in a cross-heap.
+Never moved: anything inside a scope that does not collect; anything during concurrent marking; large objects (over 16 KiB).
 
 ## Why move at all
 
@@ -36,7 +31,6 @@ Moving costs a copy, so paragc only does it when it buys something you notice:
 - **Allocation stays a pointer bump.** Copying the survivors of a young collection together leaves whole blocks empty, and the next allocations bump through them without searching.
 - **Memory stays bounded.** Without moving, a heap whose live objects are scattered keeps every half-empty block. In the fragmentation benchmark paragc ends at 111 MB RSS and cppgc, which does not move ordinary objects, at 445 MB for the same ~80 MB of live data.
 - **Young garbage costs nothing.** Only survivors are touched; the dead are never visited.
-- **Sharing stays lazy.** Promotion is a move: an object becomes visible to other processes by being copied into the cross-heap after it has proved it lives, so nothing has to decide at allocation time.
 
 ## How references follow the move
 
@@ -46,7 +40,7 @@ The collector leaves a forwarding address in the old copy and rewrites every ref
 
 - **`ScopeLocal` handles** cannot exist during a move: they are borrows of their scope, and a moving collection takes `&mut` the heap or the scope.
 - **Edges inside objects** (`ScopeLocal`, `Slot`, `WordSlot` fields) are rewritten through `Trace::relocate`, which `#[derive(Trace)]` generates.
-- **Roots, weak references and `Far` entries** live in tables the collector owns, and are rewritten there.
+- **Roots and weak references** live in tables the collector owns, and are rewritten there.
 - **Remembered slots** of old objects are rewritten in `Full` mode; in `SkipRemembered` mode their targets simply do not move.
 
 ## What you can keep across a collection

@@ -15,19 +15,14 @@ assert_eq!(heap.scope(|m| m.scope_in(&root).value), 1);   // 对象还是那个�
 
 `ScopeGlobal` 仍然找得到这个对象，值也没变，变的只是地址。
 
-## 一个对象的一生
-
-<div class="dg"><div class="dg-cap">一个对象，四个地址</div><div class="flow"><div class="step"><h5>分配</h5><span class="addr k5">0x7f3a_1c40_1040</span><p>年轻，在线程正在递增分配的块里；mark = 0</p></div><div class="arrow">→</div><div class="step"><h5>年轻回收</h5><span class="addr k2">0x7f3a_1c48_8a10</span><p>它活下来了，被复制进紧凑的块，变老</p></div><div class="arrow">→</div><div class="step"><h5>完整回收</h5><span class="addr k3">0x7f3a_1c5c_c230</span><p>它所在的块变稀疏了，疏散把它复制出去</p></div><div class="arrow">→</div><div class="step"><h5>晋升</h5><span class="addr k1">0x4008_0004_2a18</span><p>挂着跨堆、类型可共享：复制进共享内存，从此不再搬动</p></div></div></div>
-
 ## paragc 什么时候搬对象
 
 | 事件 | 搬什么 | 设置 |
 | --- | --- | --- |
-| 年轻回收 | 年轻存活者 | `SkipRemembered`（缺省）：除了老对象或别的堆的 `Far` 直接指着的，都搬 · `Full`：全搬 · `Off`：不搬 |
+| 年轻回收 | 年轻存活者 | `SkipRemembered`（缺省）：除了老对象直接指着的，都搬 · `Full`：全搬 · `Off`：不搬 |
 | 全停的完整回收 | 稀疏块（活数据不到一半）里的活对象 | 总是开启 |
-| 挂着跨堆时的年轻回收 | 可共享的存活者，搬进跨堆 | 只限 `alloc_shared` 的类型 |
 
-从不搬：不回收的 scope 里的任何对象；并发标记、一起回收期间的任何对象；大对象（超过 16 KiB）；`Far` 的目标；已经在跨堆里的对象。
+从不搬：不回收的 scope 里的任何对象；并发标记期间的任何对象；大对象（超过 16 KiB）。
 
 ## 为什么要搬
 
@@ -36,7 +31,6 @@ assert_eq!(heap.scope(|m| m.scope_in(&root).value), 1);   // 对象还是那个�
 - **分配一直是推一下指针。** 把年轻回收的存活者复制到一起，就空出整块整块的内存，后面的分配直接递增推进，不用搜索。
 - **内存有上限。** 不搬的话，活对象散落各处的堆会留着每一个半空的块。在碎片化基准里，同样约 80 MB 的活数据，paragc 结束时 RSS 是 111 MB，不搬普通对象的 cppgc 是 445 MB。
 - **年轻垃圾零成本。** 只碰存活者，死掉的对象根本不会被访问。
-- **共享仍然是惰性的。** 晋升就是一次搬动：对象证明自己活得久之后，才被复制进跨堆、让别的进程看见，分配时什么都不用决定。
 
 ## 引用怎么跟着搬
 
@@ -46,7 +40,7 @@ assert_eq!(heap.scope(|m| m.scope_in(&root).value), 1);   // 对象还是那个�
 
 - **`ScopeLocal`** 在搬动时不可能存在：它是对所属 scope 的借用，而会搬对象的回收要取 `&mut` 堆或这个 scope。
 - **对象里的边**（`ScopeLocal`、`Slot`、`WordSlot` 字段）经 `Trace::relocate` 改写，`#[derive(Trace)]` 会生成它。
-- **根、弱引用、`Far` 入口**放在回收器自己的表里，在表里改写。
+- **根和弱引用**放在回收器自己的表里，在表里改写。
 - **老对象被记下的槽**在 `Full` 模式下改写；在 `SkipRemembered` 模式下，它们的目标干脆不搬。
 
 ## 哪些东西能跨回收保存

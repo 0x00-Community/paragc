@@ -36,7 +36,7 @@
 
 # Between heaps
 
-- [Far references and group collection](far.md)
+- [Heaps in files, and pointers between heaps](files.md)
 
 # Quality and roadmap
 

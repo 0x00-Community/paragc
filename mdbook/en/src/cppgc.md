@@ -68,7 +68,6 @@ cppgc::Persistent<Node> root(node);
 | Tracing code | hand-written `Trace` | derived; `Drop` on traced types rejected at compile time |
 | Allocation threads | per-thread heaps | one heap, many threads bump-allocating at once |
 | Young objects | optional minor GC | sticky-mark young collections and reference counting by default |
-| Sharing between processes | none | cross-heaps on shared memory (Linux) |
 
 Rust gives paragc what cppgc has to buy with conservative scanning: the compiler knows when no pointer can be outside
 the collector's view.

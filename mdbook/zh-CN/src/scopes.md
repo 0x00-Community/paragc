@@ -7,13 +7,11 @@ paragc 的每个 Handle 都要回答两个问题：**属于哪个堆**，以及*
 
 | 生命周期 | 含义 | 谁带着它 |
 | --- | --- | --- |
-| `'heap` | 一个私有堆（Brand：每个堆都有自己的） | `Heap<'heap>`、`Scope<'heap, _>`、这个堆的所有指针类型、`ScopeGlobal`、`Weak`、`Far` |
+| `'heap` | 一个私有堆（Brand：每个堆都有自己的） | `Heap<'heap>`、`Scope<'heap, _>`、这个堆的所有指针类型、`ScopeGlobal`、`Weak` |
 | `'scope` | 对一个 scope 的借用：直接指针能用多久 | `ScopeLocal<'heap, 'scope, T>`，以及对象里的槽（`Slot`、`WordSlot`、`HandleSlot`） |
 
 scope 自己还有一个生命周期，即 `Scope<'heap, 'life>` 里的 `'life`：这个 scope 存在多久。为某个 scope 保留的根
 （`ScopeGlobal<'heap, 'life, B>`）带着它。
-
-`CrossHeapWeak` 和 `Signature` 不带生命周期：它们是要发给别的进程、在那边重新解析的纯数据。
 
 ## scope 可以嵌套
 
@@ -111,9 +109,3 @@ V8 给 C++ 代码的是 `Local<T>`：指向当前 `HandleScope` 里一个槽的�
 | 哪里能回收 | 任何一次分配 | scope 被可变借用的地方 |
 | 把值带出去 | `EscapableHandleScope::Escape` 复制到外层 | `scope_out` 在外层 scope 建一个根 |
 | 长期持有 | `Global<T>` | `ScopeGlobal<'heap, 'heap, B>` |
-
-## 跨堆
-
-跨堆照同样的形状，用 `'xheap`：`space.create(path, threads, |cross| ..)`（或 unsafe 的 `*_unchecked` 构造函数），
-`cross.scope(|s| ..)` 得到 `CrossHeapScope<'xheap, 'life>`，直接指针 `CrossHeapLocal<'xheap, 'scope, T>`，根
-`CrossHeapGlobal<'xheap, B>`。跨堆只在它的 scope 之外回收（别的进程可能正在里面），所以没有 scope 内回收。

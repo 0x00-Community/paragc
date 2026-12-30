@@ -32,14 +32,10 @@ pinning, as a plain library.
 **No locks anywhere.** Many mutators allocate at once from one heap. Blocks, roots, weak references and work queues are
 lock-free structures, and the thread pool is woken with one atomic word.
 
-**Heaps in shared memory, across processes.** No collector in the previous chapters lets several processes use one heap
-at once. paragc's cross-heaps do:
-
 - objects without code pointers, collected by pointer maps;
 - offsets that mean the same thing in every process;
 - crash recovery when a process dies mid-collection;
 - weak references and signatures that never make one process wait for another;
-- promotion of a private heap's survivors into a cross-heap.
 
 The rest of the book starts from the user's side ([Quick start](quickstart.md)), then goes through the private heap,
-references between heaps, and the cross-heap.
+and heaps in files.

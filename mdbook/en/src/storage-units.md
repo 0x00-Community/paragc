@@ -24,11 +24,10 @@ What goes into each:
 | Bytes charged with `charge_external` or `charge_held` | yes | yes |
 | Holes between objects, the rest of a block being filled | yes | no |
 | Empty blocks kept as spares for the next round | yes | no |
-| Objects in a cross-heap | no | no |
 | The collector's own tables (roots, handles, queues) | no | no |
 
 `effective` is exact to the byte: an object is counted when it is allocated and taken off when it is swept, released by
-its reference count or promoted into a cross-heap. Moving an object changes nothing. To keep allocation free of shared
+its reference count is released. Moving an object changes nothing. To keep allocation free of shared
 counters, a `Tlab` reports the bytes it cut when it takes a block and when its scope ends. `Scope::su_current` reports its
 own buffer first; what scopes open on *other* threads cut from their current blocks may be missing, at most two blocks each.
 
@@ -91,7 +90,7 @@ when it is set: set it again for more, or give it spare ones and turn them off.
 | A `Tlab` took a block | the allocating thread |
 | A large object was made | the allocating thread |
 | Bytes were charged with `charge_external` or `charge_held` | the charging thread |
-| A sweep finished: at the end of `collect`, `collect_young`, `collect_group`, `shrink` and `sweep_concurrently` | the thread that called it |
+| A sweep finished: at the end of `collect`, `collect_young`, `shrink` and `sweep_concurrently` | the thread that called it |
 
 Three things follow:
 

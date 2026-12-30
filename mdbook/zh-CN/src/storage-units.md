@@ -22,10 +22,9 @@
 | 用 `charge_external` 或 `charge_held` 记账的字节 | 算 | 算 |
 | 对象之间的空洞、正在填的块剩下的部分 | 算 | 不算 |
 | 留给下一轮备用的空块 | 算 | 不算 |
-| cross-heap 里的对象 | 不算 | 不算 |
 | 回收器自己的表（根、句柄、队列） | 不算 | 不算 |
 
-`effective` 逐字节准确：对象在分配时计入，在被清扫、被引用计数释放或晋升进跨堆时减掉，搬动不影响。为了让分配不碰共享计数，`Tlab` 在取块和
+`effective` 逐字节准确：对象在分配时计入，在被清扫或被引用计数释放时减掉，搬动不影响。为了让分配不碰共享计数，`Tlab` 在取块和
 scope 结束时才上报切出的字节。`Scope::su_current` 会先上报自己的缓冲；**别的**线程上还开着的 scope 从当前块里切出的部分可能还没算进来，每个至多两个块。
 
 该用哪个：
@@ -82,7 +81,7 @@ heap.watch_su(1, SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising }, 
 | `Tlab` 取了一个块 | 分配线程 |
 | 造了一个大对象 | 分配线程 |
 | 用 `charge_external` 或 `charge_held` 记了账 | 记账线程 |
-| 清扫结束：`collect`、`collect_young`、`collect_group`、`shrink`、`sweep_concurrently` 的末尾 | 调用它们的线程 |
+| 清扫结束：`collect`、`collect_young`、`shrink`、`sweep_concurrently` 的末尾 | 调用它们的线程 |
 
 由此有三点要注意：
 

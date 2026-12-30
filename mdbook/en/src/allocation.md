@@ -22,10 +22,7 @@ a fresh block. The current run stays in place for small objects, so a medium obj
 
 ## Large objects
 
-An object above `LARGE` (16 KiB) is allocated on its own:
-
-- up to 64 KiB, from runs of blocks;
-- from 64 KiB, with its own `mmap`.
+An object above `LARGE` (16 KiB) is allocated on its own, in a run of whole blocks.
 
 Large objects are never moved. Sweeping frees them whole. Their size is rounded up to whole lines (256 bytes), which
 the header counts, so one object can be just under 4 GiB (`MAX_OBJECT`).

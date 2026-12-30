@@ -15,21 +15,22 @@ paragc 不拿锁，回收里也不拿。共享状态的变化全靠原子操作�
 
 | 文件 | 内容 |
 | --- | --- |
-| `layout.rs` | 块、行、对象头、跨堆窗口布局与超级块 |
-| `mark.rs` | `Tracer`、工作窃取工人组、复制器、跨堆标记器 |
+| `layout.rs` | 块、行、对象头 |
+| `pages.rs` | 从段里取块和连续的块 |
+| `segment.rs` | 段：一个堆的地址与内存，可以是文件 |
+| `heap/image.rs` | 把堆写进文件、打开文件里的堆 |
+| `types.rs` | 类型表：编号、键、追踪与析构函数 |
+| `mark.rs` | `Trace`、`Tracer`、工作窃取工人组、复制器 |
 | `sweep.rs` | 清扫与大对象 |
-| `handle.rs` | `ScopeLocal`、`Slot`、`WordSlot`、`ScopeGlobal`、`Weak`、`Far`、跨堆 Handle、`Signature`、`Shared` |
-| `shm.rs` | 跨堆地址区、窗口、堆号、进程死活（Linux） |
+| `handle.rs` | `ScopeLocal`、`Slot`、`WordSlot`、`ScopeGlobal`、`Weak`、`Handle`、`Fat` |
 | `snapshot.rs` | 哪些对象活着、为什么：`Heap::snapshot` |
 | `storageunit.rs` | 存储单元：堆的占用、`ExternalCharge`、盯用量的钩子表 |
 | `sync.rs` | 无锁构件与 futex 等待 |
 
-跨堆的条目都挂在 `cfg(crossheap)` 上，这个 cfg 只在 Linux 且开了 `crossheap` feature 时由 `build.rs` 设置。
-
 ## 风格
 
 - 代码、注释、消息、文档用英文；README 英文（缺省）加中文两份。
-- `cargo clippy --all-targets` 在 `pedantic` 下干净，开不开 `--features crossheap` 都一样。
+- `cargo clippy --all-targets` 在 `pedantic` 下干净。
 - 大小、阈值、位字段一律用具名常量，不写裸数字。
 - 每个 `unsafe` 块都用 `// SAFETY:` 注释写明为什么安全。
 

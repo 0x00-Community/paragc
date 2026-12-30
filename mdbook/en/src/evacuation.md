@@ -32,8 +32,6 @@ Other workers that reach the old copy either wait for `BUSY` to clear or follow 
 
 - Large objects.
 - Anything during concurrent marking.
-- Targets of `Far` references from other heaps: their blocks drop out of evacuation before marking starts. See
-  [Far references](far.md).
 - Objects that young collections in `SkipRemembered` mode promote in place. See [Young collections](young.md).
 
 ## Consequence for users

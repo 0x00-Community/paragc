@@ -17,7 +17,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crossbeam_utils::Backoff;
 
-use crate::Trace;
 use crate::mark::Tracer;
 use crate::pages::Pages;
 use crate::sync::Panics;
@@ -130,9 +129,8 @@ pub enum Claim {
 }
 
 impl Header {
-    /// `mark`: the initial mark epoch. `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory), and for a large object a whole number of lines ([`Header::large_bytes`]).
-    pub fn new<T: Trace>(types: &Types, bytes: usize, large: bool, mark: u32) -> Self {
-        let what = Self::what(types, TypeInfo::of::<T>());
+    /// `what`: see [`Header::what`]. `mark`: the initial mark epoch. `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory), and for a large object a whole number of lines ([`Header::large_bytes`]).
+    pub fn new(what: u64, bytes: usize, large: bool, mark: u32) -> Self {
         let unit = Self::unit(large);
         debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(unit) && (large || bytes <= LARGE), "allocation checks and rounds the size first");
         #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK units")]
@@ -308,7 +306,8 @@ impl Header {
         self.what.store(Self::what(types, info), Ordering::Relaxed);
     }
 
-    fn what(types: &Types, info: &'static TypeInfo) -> u64 {
+    /// What the headers of objects of a type say of it in the heap `types` belongs to.
+    pub fn what(types: &Types, info: &'static TypeInfo) -> u64 {
         u64::from(types.number(info)) | if info.drop.is_some() { FINALIZE } else { 0 }
     }
 

@@ -8,14 +8,11 @@ introduced in 0.7.0.
 
 | Lifetime | Means | Carried by |
 | --- | --- | --- |
-| `'heap` | one private heap (a brand: every heap has its own) | `Heap<'heap>`, `Scope<'heap, _>`, every pointer type of that heap, `ScopeGlobal`, `Weak`, `Far` |
+| `'heap` | one private heap (a brand: every heap has its own) | `Heap<'heap>`, `Scope<'heap, _>`, every pointer type of that heap, `ScopeGlobal`, `Weak` |
 | `'scope` | a borrow of a scope: how long a direct pointer stays valid | `ScopeLocal<'heap, 'scope, T>`, and the slots inside objects (`Slot`, `WordSlot`, `HandleSlot`) |
 
 A scope also has a lifetime of its own, `'life` in `Scope<'heap, 'life>`: how long the scope exists. Roots kept for
 a scope (`ScopeGlobal<'heap, 'life, B>`) carry it.
-
-`CrossHeapWeak` and `Signature` carry no lifetime: they are plain data meant to be sent to other processes and resolved
-there.
 
 ## Scopes nest
 
@@ -119,10 +116,3 @@ where collection is allowed instead:
 | Where collection may happen | at any allocation | where the scope is mutably borrowed |
 | Carrying a value out | `EscapableHandleScope::Escape` copies into the outer scope | `scope_out` makes a root of the outer scope |
 | Long-lived value | `Global<T>` | `ScopeGlobal<'heap, 'heap, B>` |
-
-## Cross-heaps
-
-Cross-heaps follow the same shape with `'xheap`: `space.create(path, threads, |cross| ..)` (or the unsafe
-`*_unchecked` constructors), `cross.scope(|s| ..)` giving a `CrossHeapScope<'xheap, 'life>`, direct pointers
-`CrossHeapLocal<'xheap, 'scope, T>`, and roots `CrossHeapGlobal<'xheap, B>`. A cross-heap is collected only outside its
-scopes (other processes may be inside), so it has no in-scope collection.

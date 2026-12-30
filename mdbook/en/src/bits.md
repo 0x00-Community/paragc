@@ -4,9 +4,9 @@ Every word paragc and j8 put in memory, drawn to scale where it helps. Widths ar
 
 ## A private object
 
-An object is a 24-byte header, the data, and an optional tail, rounded up to 8 bytes: `(HEADER + size_of::<T>() + tail).next_multiple_of(8)`. A `ScopeLocal` points at the data, not at the header.
+An object is a 16-byte header, the data, and an optional tail, rounded up to 8 bytes: `(HEADER + size_of::<T>() + tail).next_multiple_of(8)`. A `ScopeLocal` points at the data, not at the header.
 
-<div class="dg"><div class="dg-cap">Memory of one private object</div><div class="bf ruled"><div class="k1" style="--w:4"><b>mark</b><small>4 B</small><u>0</u></div><div class="k2" style="--w:4"><b>info</b><small>4 B</small><u>4</u></div><div class="k3" style="--w:8"><b>visit</b><small>trace / relocate / ask</small><u>8</u></div><div class="k4" style="--w:8"><b>drop</b><small>destructor, or the new address after a move</small><u>16</u></div><div class="k5" style="--w:14"><b>data <code>T</code></b><small>size_of::&lt;T&gt;()</small><u>24 ▲ ScopeLocal</u></div><div class="k6 dim" style="--w:8"><b>tail</b><small>plain bytes, optional</small><u>24 + T</u><u class="end">end</u></div></div><div class="dg-note"><code>ScopeLocal</code> points here ↑ at offset 24</div></div>
+<div class="dg"><div class="dg-cap">Memory of one private object</div><div class="bf ruled"><div class="k1" style="--w:4"><b>mark</b><small>4 B</small><u>0</u></div><div class="k2" style="--w:4"><b>info</b><small>4 B</small><u>4</u></div><div class="k3" style="--w:8"><b>type</b><small>type number, or the new address after a move</small><u>8</u></div><div class="k5" style="--w:14"><b>data <code>T</code></b><small>size_of::&lt;T&gt;()</small><u>16 ▲ ScopeLocal</u></div><div class="k6 dim" style="--w:8"><b>tail</b><small>plain bytes, optional</small><u>16 + T</u><u class="end">end</u></div></div><div class="dg-note"><code>ScopeLocal</code> points here ↑ at offset 16</div></div>
 
 <div class="dg"><div class="dg-cap"><code>mark</code> · u32 · bit 31 on the left</div><div class="bf"><div class="k7" style="--w:3"><b>FORWARDED</b><small>moved</small><i>31</i></div><div class="k3" style="--w:3"><b>BUSY</b><small>being copied</small><i>30</i></div><div class="k1" style="--w:26"><b>epoch</b><small>epoch of the last mark · 0 = young</small><i>29 … 0</i></div></div><div class="dg-note">FORWARDED and BUSY exist only during a collection that moves objects. The epoch never reaches them: MAX_EPOCH = 2³⁰ − 1.</div></div>
 
@@ -16,14 +16,6 @@ An object is a 24-byte header, the data, and an optional tail, rounded up to 8 b
 
 The header is 16 bytes and holds no code pointer: another process may read and collect the object without linking its type. `mark` and `info` are the same two words, so blocks, lines and sweeping share their code with the private heap.
 
-<div class="dg"><div class="dg-cap">Memory of one cross-heap object</div><div class="bf ruled"><div class="k1" style="--w:4"><b>mark</b><small>4 B</small><u>0</u></div><div class="k2" style="--w:4"><b>info</b><small>4 B</small><u>4</u></div><div class="k3" style="--w:4"><b>ty</b><small>type-table index</small><u>8</u></div><div class="k4" style="--w:4"><b>stamp</b><small>birth stamp</small><u>12</u></div><div class="k5" style="--w:14"><b>data <code>T</code></b><small>size_of::&lt;T&gt;()</small><u>16</u></div><div class="k6 dim" style="--w:8"><b>tail</b><small>plain bytes, optional</small><u>16 + T</u><u class="end">end</u></div></div></div>
-
-## Promotion swaps the header
-
-When a private object moves into a cross-heap, its 24-byte header becomes a 16-byte one. The data and the tail are copied byte for byte.
-
-<div class="dg"><div class="dg-cap"></div><div class="swap"><span>private</span><div class="bf"><div class="k1" style="--w:24"><b>Header</b><small>24 B</small></div><div class="k5" style="--w:32"><b>T</b></div><div class="k6" style="--w:16"><b>tail</b></div></div><span>cross-heap</span><div class="bf"><div class="k3" style="--w:16"><b>PHeader</b><small>16 B</small></div><div class="k5" style="--w:32"><b>T</b></div><div class="k6" style="--w:16"><b>tail</b></div><div class="dim" style="--w:8"><b></b></div></div></div></div>
-
 ## A block and its metadata
 
 Every 32 KiB block has 128 lines of 256 bytes. Each line has a `u32` mark: the epoch of the last collection that found something alive in it. Allocation bumps through runs of free lines.
@@ -32,7 +24,7 @@ Every 32 KiB block has 128 lines of 256 bytes. Each line has a `u32` mark: the e
 
 ## Zoom into one line
 
-A line is 32 granules of 8 bytes. The **start bitmap** has one bit per granule, set at the first granule of each object; sweeping and cross-heap lookups walk it. 512 bytes of line marks plus 512 bytes of start bits per block.
+A line is 32 granules of 8 bytes. The **start bitmap** has one bit per granule, set at the first granule of each object; sweeping walks it. 512 bytes of line marks plus 512 bytes of start bits per block.
 
 <div class="dg"><div class="dg-cap">One 256-byte line: objects A, B, C (6, 3 and 12 granules) and two holes</div><div class="bf exact ruled"><div class="k1" style="--w:6"><b>A</b><small>48 B</small><u>0</u></div><div class="k2" style="--w:3"><b>B</b><small>24 B</small><u>48</u></div><div class="dim" style="--w:5"><b>hole</b><small>40 B</small><u>72</u></div><div class="k3" style="--w:12"><b>C</b><small>96 B</small><u>112</u></div><div class="dim" style="--w:6"><b>hole</b><small>48 B</small><u>208</u><u class="end">256 B</u></div></div><div class="dg-sub">start bitmap: one bit per granule, set where an object begins</div><div class="gran bits"><span class="on">1</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="on">1</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="on">1</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span><span class="">0</span></div></div>
 
@@ -51,14 +43,6 @@ A JS `Value` is one NaN-boxed 64-bit word. A double is stored as it is. Every ot
 <div class="dg"><div class="dg-cap">any other value</div><div class="bf"><div class="k7" style="--w:12"><b>0xFFF</b><i>63 … 52</i></div><div class="k4" style="--w:4"><b>kind</b><small>kind + 1</small><i>51 … 48</i></div><div class="k1" style="--w:48"><b>payload</b><small>address, index or bit</small><i>47 … 0</i></div></div></div>
 
 <div class="dg"><div class="dg-cap">Top 16 bits by kind (blue: points into the heap)</div><div class="chips"><div class="chip"><b>0xFFF1</b><span>undefined</span><small>no payload</small></div><div class="chip"><b>0xFFF2</b><span>null</span><small>no payload</small></div><div class="chip"><b>0xFFF3</b><span>boolean</span><small>0 or 1</small></div><div class="chip"><b>0xFFF5</b><span>uninitialised (TDZ)</span><small>no payload</small></div><div class="chip"><b>0xFFF6</b><span>lazy value</span><small>index</small></div><div class="chip ptr"><b>0xFFF8</b><span>string</span><small>address</small></div><div class="chip ptr"><b>0xFFF9</b><span>symbol</span><small>address</small></div><div class="chip ptr"><b>0xFFFA</b><span>bigint</span><small>address</small></div><div class="chip ptr"><b>0xFFFB</b><span>object</span><small>address</small></div><div class="chip ptr"><b>0xFFFC</b><span>accessor pair</span><small>address</small></div><div class="chip ptr"><b>0xFFFD</b><span>context</span><small>address</small></div></div><div class="dg-note">Every kind that points into the heap starts at <code>0xFFF8</code>, exactly where <code>WordSlot</code> starts treating a word as a pointer. A JS value in a <code>WordSlot</code> (j8's <code>ValueCell</code>) is therefore an edge the collector traces, counts and moves, and the kind survives the move.</div></div>
-
-## Cross-heap words
-
-<div class="dg"><div class="dg-cap"><code>CrossHeapSlot</code> · u64</div><div class="bf"><div class="k1" style="--w:64"><b>offset</b><small>offset from the start of the region · the same in every process</small><i>63 … 0</i></div></div></div>
-
-<div class="dg"><div class="dg-cap"><code>CrossHeapWeak</code> · u64</div><div class="bf"><div class="k1" style="--w:37"><b>offset / 8</b><small>1 TiB region: 40 bits − 3</small><i>63 … 27</i></div><div class="k4" style="--w:27"><b>stamp</b><small>low 27 bits</small><i>26 … 0</i></div></div></div>
-
-<div class="dg"><div class="dg-cap"><code>Signature</code> · 32 bytes</div><div class="bf"><div class="k1" style="--w:8"><b>word</b><small>weak word</small><i>8 B</i></div><div class="k3" style="--w:8"><b>incarnation</b><small>heap incarnation</small><i>8 B</i></div><div class="k5" style="--w:16"><b>type key</b><small>type key</small><i>16 B</i></div></div></div>
 
 ## Example: a JS string
 

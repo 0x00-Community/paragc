@@ -22,6 +22,7 @@ pub struct TypeInfo {
     /// [`Trace::NO_EDGES`]
     pub no_edges: bool,
     /// [`Trace::SELF_CONTAINED`]
+    #[cfg_attr(any(not(mapped), miri), expect(dead_code, reason = "only asked for heaps in files"))]
     pub self_contained: bool,
     size: usize,
     align: usize,
@@ -45,6 +46,7 @@ impl TypeInfo {
     }
 
     /// What tells the type in a file from others, and from what it was before its definition changed.
+    #[cfg_attr(any(not(mapped), miri), expect(dead_code, reason = "only asked for heaps in files"))]
     pub fn key(&self) -> u64 {
         self.description().hash
     }

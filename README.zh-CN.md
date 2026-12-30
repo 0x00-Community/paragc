@@ -31,9 +31,9 @@ paragc 是**给多个线程共用一个堆的 Rust 程序用的追踪式垃圾�
 paragc 的每一部分都要守住下面几条。违反其中任何一条的设计，再方便也不采用。
 
 1. **没有永生的东西。** 堆里的每个对象，一旦不可达就会被回收，运行时元数据也不例外：宿主的 shape、字节码、类型描述、缓存。没有永久区，没有「只分配不释放」的 arena，不存在设计上的泄漏。必须保持地址不变的东西，放进不搬家的空间，但照样回收。
-2. **不用锁。** 分配、回收、线程之间的协调，都靠原子操作、无锁结构和线程挂起，任何地方都不拿互斥锁。（建 `Segment` 和删它的名字时，会短暂拿一下编号的文件锁；使用时不拿。）
+2. **不用锁。** 分配、回收、线程之间的协调，都靠原子操作、无锁结构和线程挂起，任何地方都不拿互斥锁。（放在文件里的堆，打开期间拿着文件锁，挡住别的进程。）
 3. **靠借用互斥。** 全停回收取 `&mut Heap`，`ScopeLocal` 出不了自己的 `scope`。借用检查器证明此时没有 mutator 在里面，所以没有安全点、不扫栈、不做保守式钉住。
-4. **内存不属于进程。** `Segment` 跟着名字活；进程来了就用，用完就走。
+4. **内存不属于进程。** 堆可以就是一个文件：建它的进程走了它还在，别的进程接着用。
 
 ## 🔥 有什么不同
 
@@ -49,12 +49,12 @@ paragc 的每一部分都要守住下面几条。违反其中任何一条的设�
 | 🏃 **并行回收** | 每个堆一个常驻线程池（两次回收之间线程挂起）。标记：每个工人一个 crossbeam 工作窃取双端队列、成批偷；清扫（含析构）：块按批分给同一批工人。 |
 | 🏷️ **带Brand的 Handle** | `ScopeLocal<'heap, 'scope, T>` 逃不出 `scope` 的闭包；`ScopeGlobal<'heap, 'heap, B>` 不带生命周期，可以存在任何地方、跨线程传。 |
 | 🪪 **Handle** | `Scope::alloc_handle` 返回 `Handle<'heap, 'scope, T>`，指向堆里 handle 表的表项而不是对象本身。对象搬动只改写表项，所以 handle、它的 `==` / `Hash` 和 `Handle::id` 永远不变（不用重新哈希，id 可以写进生成的代码）；读取多一次加载。handle 是强边，存的时候不走屏障（`HandleSlot`）；带 handle 的对象由完整回收释放。 |
-| 🪶 **弱引用** | `Weak<B>` 像 `ScopeGlobal<'heap, 'heap, B>` 一样不带生命周期、放在哪都行，但不保活对象：每次回收（完整、年轻、并发标记收尾、一起回收）在标记之后、清扫之前清空目标没被标到的，搬走的跟着改地址；`Scope::upgrade` 取回 `Option<ScopeLocal>`，`Weak::is_cleared` 不进 scope 也能查。 |
+| 🪶 **弱引用** | `Weak<B>` 像 `ScopeGlobal<'heap, 'heap, B>` 一样不带生命周期、放在哪都行，但不保活对象：每次回收（完整、年轻、并发标记收尾）在标记之后、清扫之前清空目标没被标到的，搬走的跟着改地址；`Scope::upgrade` 取回 `Option<ScopeLocal>`，`Weak::is_cleared` 不进 scope 也能查。 |
 | 🔣 **字槽** | `WordSlot<'heap, 'scope>` 放使用者自己编码的 `u64`（NaN 装箱之类）：不小于 `WORD_POINTER_MIN`（`0xFFF8 << 48`）的字是指针，低 48 位是对象数据地址、高 16 位是使用者自己的标签，疏散时原样保留；别的字是普通数据。屏障、计数、搬迁与 `Slot` 相同；`word_pointer` 解出字里的指针。 |
-| 🔗 **堆之间直接引用** | `Far<'heap, 'scope, B>` 让一个堆的对象直接指着同一进程里另一个堆的对象：不复制、不经过间接表。每个堆仍然各自回收；`Heap::collect_group` 把几个堆一起追踪，收掉跨堆的环。 |
-| 🗄️ **没有主人的共享内存**（Linux、macOS） | `Segment` 是一个文件，打开它的每个进程都映射同一份（Linux 上放 `/dev/shm`）。它归路径、不归进程：建它的进程退出或被杀，它都还在，直到 `Segment::unlink`。它要么完整地出现在路径上，要么不出现；`SegmentSpace::reserve_fixed` 让每个进程都映射在同一个地址。 |
+| 🔗 **thin 与 fat 指针** | 堆内用地址指向对象（`ScopeLocal`、`Slot`）。`Fat<B>` 从堆外指：堆的 `u32` 编号加对象在那个堆里的表项号，共 8 字节，可以放在别的堆、别的进程和文件里，对象搬家也不失效。它不保活对象。 |
+| 🗄️ **文件里的堆**（Linux、macOS） | `Heap::dump` 把堆按内存原样写出，任何进程用 `Heap::open` 接着用，不做任何转换。`Segment::load` 写时复制地映射，许多进程可以同时用；`Segment::create` 和 `Segment::open` 让文件本身就是内存，进程轮流使用（[详见](mdbook/zh-CN/src/files.md)）。 |
 | 📦 **机会式疏散** | 暂停式回收在标记的同时把稀疏块里的活对象搬走（Immix defrag）：一遍里完成标记、复制、改写全部边。存活不到半块的都是候选，最稀疏的先搬、不设块数上限；块占的比「存活 + 一轮允许新分配的」多出 1.5 倍时 `collect_if_needed` 提前做完整回收。并发标记从不搬对象，所以 mutator 不需要读屏障。 |
-| 🐣 **年轻回收** | `Heap::collect_young` 只追上次回收后分配的对象，从根与写屏障记下的槽出发，只扫上次回收后分配过的块；老对象一个不碰。存活的年轻对象搬进紧凑的块（`YoungEvacuation`，缺省 `SkipRemembered`：老对象直接指着的、别的堆经 `Far` 指着的原地晋升，其余的搬走，老对象一个字节都不改；`Full` 连记忆集里的槽也改写；`Off` 不搬）。`collect_if_needed` 平时做年轻回收、每几次穿插一次完整回收（LXR 式年轻对象回收的第一期）。 |
+| 🐣 **年轻回收** | `Heap::collect_young` 只追上次回收后分配的对象，从根与写屏障记下的槽出发，只扫上次回收后分配过的块；老对象一个不碰。存活的年轻对象搬进紧凑的块（`YoungEvacuation`，缺省 `SkipRemembered`：老对象直接指着的原地晋升，其余的搬走，老对象一个字节都不改；`Full` 连记忆集里的槽也改写；`Off` 不搬）。`collect_if_needed` 平时做年轻回收、每几次穿插一次完整回收（LXR 式年轻对象回收的第一期）。 |
 | 🔢 **引用计数** | 老对象带一个小计数，由 `Slot` 写屏障维护（每个槽每轮登记一次），在年轻回收时结算。停顿里只加增量、把减量放进队列；`sweep_concurrently` 在线程池上与 mutator 并发地连锁释放计数归零的对象，它们的行在下一次停顿还给分配器。追踪（完整回收）少跑，只为环与计数溢出的对象（LXR 第二、三期）。 |
 | 🛡️ **编译期检查** | `#[derive(Trace)]` 拒绝被追踪的类型实现 `Drop`；对象数据对齐超过 8 字节直接编译报错。 |
 
@@ -172,7 +172,7 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
 | 块 | 按 32 KiB 对齐，对象地址抹低位就是块起点；块头是行标记（每行一个 `u32` 纪元）和对象起点位图（每 8 字节一位）。分配缓冲把落在同一个位图字里的对象起点位攒着，换字、领新块或 `scope` 返回时一次原子 OR 写进去（之前没人读：两次回收之间块只归这个缓冲，后台释放只清老对象的位） |
 | 分配 | 分配缓冲拿着一个块，在「行标记 ≠ 当前纪元」的连续空行里碰撞；放不下找下一个空洞，块用完了依次领「有空行的块」→「全空的块」→ 新块。比一行大、当前空洞放不下的对象走溢出游标（Immix 的溢出分配）：它先在可用块里找有够大连续空行的（最多看 8 个），没有就开新块，当前空洞留给小对象。超过半块（16 KiB）的对象单独分配，64 KiB 起单独 mmap |
 | 块的来源 | Linux 和 macOS 上每个堆自己 mmap 2 MiB 一段，切成按 32 KiB 对齐的块；热池之外还回来的块把内存还给系统（Linux `MADV_DONTNEED`，macOS `MADV_FREE_REUSABLE`），地址进无锁池复用，堆析构时解除映射（不经系统分配器：对齐分配有额外开销，还给 glibc 或 macOS malloc 的内存留着常驻）。其他平台与 Miri 下走全局分配器 |
-| 对象头 | 24 字节：追踪函数、析构函数、标记纪元（原子）、粒度数（最高位 = 大对象） |
+| 对象头 | 16 字节：标记纪元（原子）、大小与引用计数和标志、类型编号（搬走后存新地址） |
 | 标记 | 根分给各工人；`swap(纪元)` 抢到的线程负责这个对象：写它跨的行标记、压进自己的队列（没有边的类型不压） |
 | 结束判定 | 自己的队列空、也偷不到 ⇒ 空闲计数 +1，边等边偷；全部工人空闲 ⇒ 结束 |
 | 线程池 | 每个线程在回收第一次大到用得上它时起、活到堆析构；分派 = 一个原子字（代号 + 参与人数）加一代、只叫醒参与的工人；空闲工人先退避再挂起；工人里的 panic 在回收线程上重新抛出 |
@@ -180,7 +180,7 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
 | 年轻疏散 | 上次回收后分配过的块都标成疏散；`SkipRemembered` 先把记忆集里的槽的目标与入口目标原地标上（本轮已标的不搬），其余追到的年轻对象复制进可用块与新块、留下转发地址，根表与被扫描的年轻对象的边改成新地址（`Trace::relocate`）；`Full` 由 0 号工人把记忆集里的槽也改成新地址。引用计数在标记之后结算（用搬后的地址）。年轻回收不扫描老对象：按地址建索引的结构只要指着年轻对象，它自己也得是年轻的（改动时挪进新分配的对象） |
 | 根 | `ScopeGlobal<'heap, 'heap, B>` 占根表一个槽；根表只追加，空槽号在回收时整理成只读数组、scope 期间原子游标领取 |
 | 弱引用 | `Weak<B>` 占弱表（同样的槽表，不当根）一个槽。每次停顿标记（含疏散）做完、清扫之前过一遍弱表：目标搬走了改成新地址，没标到本轮纪元的清空（Handle 同时析构时用 CAS，不改回去），所以 scope 里弱表只指着活对象。活着的目标引用计数粘住：按计数释放在后台、与 mutator 并发，弱引用来不及先清空，只能交给追踪；粘住在算出减量的同一次停顿里、早于后台处理，所以老对象只剩弱引用后要等下一次完整回收才清。并发标记期间 `upgrade` 走读屏障（和写屏障同一个 `remember`：标上、进灰队列），否则快照时只剩弱引用、标记中被取出挂到黑对象底下的对象会漏标 |
-| 堆之间的引用 | 建 `Far`（同时在两个堆的 `scope` 里）在目标堆的根表领一个槽，槽里还记着持有方堆；持有 `Far` 的对象被析构（清扫或引用计数释放）时还槽。目标堆单独回收时这些入口就是根，年轻回收、引用计数、并发标记都不用改。入口对象不搬：疏散回收开始标记之前，入口目标所在的块撤掉疏散（改当搬入目标），年轻疏散则先把入口目标原地标上，所以 `Far` 永远不用改写。`collect_group` 不把组内持有的入口当根：各堆从自己的根出发标记，追踪到 `Far` 就把目标交给目标堆（按那个堆的纪元标灰），轮流标到没有哪个堆还有灰对象；组内持有、目标没被标到的入口属于已死的持有方，清空，免得之后的回收拿它去碰已释放的对象 |
+| 文件里的堆 | 文件就是内存，每个块在原来的位置，后面跟着几张表：纪元、根、按编号列的类型（带由定义算出的键）、块、大对象、Handle。映射回原地址时什么都不用改，换了地址就把每条边改写一次。类型不认识或改过、文件没写完整，都拒绝打开 |
 | 缓冲过期 | 缓冲记着（堆, 回收次数），回收过就重来（它的块已被重新分类） |
 | 并发标记 | 开头：先把上一轮扫完（它按「纪元 ≠ 那一轮」判死，必须在新一轮把活对象标成更新纪元之前结束）；握手字（最高位请求，低位是 scope 里的线程数）挂上请求、等 scope 里没人、把根标灰、撤请求——paragc 不扫栈，快照只能在没有 mutator 拿着未挂根的 `ScopeLocal` 时照；然后在线程池上标记。标记期间 `Slot` 写入把被覆盖的旧值标上并放进堆的灰队列（初始快照），新对象直接拿本轮纪元、连同行一起标上（黑分配）。空行 = 行标记早于上次完成的纪元，标记方刚写上新纪元的行不会被当成空行。`finish_marking` 并行清空灰队列 |
 | 并发清扫 | `finish_marking` 把全部块与大对象交给清扫器就返回。领用是原子游标，每个块恰好被领到的那个线程扫一次、扫完才交出去：mutator 要块时先拿扫好的，没有就领一个没扫的当场扫；`sweep_concurrently` 在线程池上扫剩下的，并等别人手里领走的扫完。新对象带上次完成的纪元，清扫期间分配的不会被当成死的。`collect` = `finish_marking` + `sweep_concurrently` |
@@ -205,11 +205,9 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
   手写有边的 `Trace` 还要实现 `relocate`（derive 会生成）。
 - 不要在同一个堆的 `scope` 里调用 `mark_concurrently`：它会一直等自己走空。
 - 有 `ScopeLocal` 字段的类型不许实现 `Drop`：析构顺序不定，`Drop` 里可能碰到已经析构的对象。derive 会检查，`#[trace(unsafe_drop)]` 关掉检查。
-- 只有从 `ScopeGlobal`（或别的堆里的 `Far`）可达的对象能活过回收。
+- 只有从 `ScopeGlobal` 可达的对象能活过回收。
 - `Weak` 不保活：只有弱引用指着的年轻对象下一次年轻回收就清空，老对象下一次完整回收清空。读要带它所在堆的 `Scope`（`m.upgrade(&weak)`）。
-- `Far` 用 `Far::new(holder, target, gc)` 建（同时在两个堆的 `scope` 里），只能放进持有方堆的对象里（Brand 限制），
-  读要带目标堆的 `Scope`（`far.get(mb)`）。建好后不变；要改指向，把它放在 `Slot` 后面的对象里、换掉那个对象。同一个堆里的边用 `Slot`。
-- 跨堆的环只有 `Heap::collect_group` 能收。
+- `Fat` 用 `Scope::fat` 建、用 `Scope::thin` 读，都在对象所在的堆的 scope 里；对象要靠那个堆自己留住。
 - 回收进行中释放的根，它指的对象可能要到下一次回收才死。
 - 只支持 `std`。
 
@@ -241,26 +239,21 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
 | `background_release_while_mutating` | 整条老链一次扔掉：`finish_young` 返回时一个都还没析构；之后连锁释放在线程池上跑、mutator 同时照常挪，不析构还挂着的；下一次停顿空出的行被复用 |
 | `concurrent_marking_recounts` | 一轮并发标记（mutator 挪动、黑对象把节点挂到自己底下）收尾后计数立刻可信：扔掉的老链在下一次年轻回收按计数释放，之后几轮不误收挂着的节点 |
 | `reference_counting_leaves_cycles_to_tracing` | 整体扔掉的老对象链在年轻回收时按计数释放（500 层连锁）；两节点的环留到完整回收 |
-| `far_targets_are_pinned_during_young_evacuation` | 年轻疏散（`Full`）也不搬别的堆经 `Far` 直接指着的年轻对象，只有根的照常搬走 |
-| `far_targets_are_pinned_during_evacuation` | 稀疏块，留下的对象一半还被别的堆直接指着：回收疏散了另一半，被指着的原地不动（根的路径与 `Far` 看到同一个对象），析构数精确 |
 | `weak_does_not_keep_alive` · `weak_inside_heap_objects` | 只剩弱引用的对象被回收、弱引用清空，挂着的取得到原值；放在堆对象里的弱引用随持有者析构 |
 | `weak_follows_evacuation` · `young_collection_clears_young_targets` | 疏散后弱引用与强引用看到同一个新副本、旧副本不析构；年轻回收三种搬法下没有强引用的年轻对象清空、活着的取得到原值 |
 | `weak_targets_wait_for_tracing` | 老对象最后一个强引用没了：没有弱引用的按计数释放，有弱引用的留到完整回收 |
 | `upgrade_during_concurrent_marking_keeps_target` · `weak_churn_while_marking_concurrently` | 快照时只剩弱引用、标记期间被取出挂进别的对象的对象活过收尾（读屏障）；4 个线程建弱引用、取出挂上，另一个线程并发标记，每轮析构数恰好 |
 | `survives_full_collections_and_cut_frees_the_rest` · `young_collection_*` · `concurrent_marking_while_rewriting` | `WordSlot`：完整、年轻（三种搬法）、并发回收后标签与数原样，目标活着；指针字换成数后它指着的按计数、按追踪都能收掉 |
-| `group_collection_clears_weak` | 只经别的堆的 `Far` 可达的对象：单独回收不清，持有者死后一起回收才清 |
 | `far_keeps_target_until_holder_dies` · `far_survives_holder_heap_drop_order` | 自己没有根的目标在持有方活着时挺过所在堆的完整、年轻回收；持有方堆析构了持有方之后才收；目标堆先析构也安全 |
-| `cross_heap_cycle_needs_group_collection` · `rings_over_eight_heaps` | 跨 2 个、8 个堆的环挺过各堆单独回收；缺几个堆的组收不掉（组外的持有方是根）；整组一起回收恰好收掉没挂根的环，留下的环走得通 |
-| `eight_threads_relink_far_holders` | 8 线程 × 8 堆不停换掉指向别的堆的持有对象、读回来核对，另一个线程同时对每个堆并发标记；完整、年轻、一起回收轮流来；最后每个目标都被回收，没有提前的 |
 
-全部测试也在 Miri 下跑（Stacked Borrows 和 Tree Borrows，`cfg(miri)` 下自动缩规模）。`Segment` 的除外：Miri 映射不了文件。
+全部测试也在 Miri 下跑（Tree Borrows；Stacked Borrows 会停在 `crossbeam-epoch` 里），`cfg(miri)` 下自动缩规模。文件里的堆除外：Miri 映射不了文件。
 要加 `-Zmiri-ignore-leaks`：
 crossbeam-epoch 的全局回收器退出时还拿着延迟释放的垃圾；每堆 4 个回收线程时 Stacked Borrows 还会在 crossbeam-epoch 内部报违例，
 所以 Miri 下测试用 2 个；`gc` 的两条并发测试和 `far_targets_are_pinned_during_evacuation`、`eight_threads_relink_far_holders`
 在 Stacked Borrows 下仍会碰到 crossbeam-epoch 内部那处违例（crossbeam-deque 压栈时），Tree Borrows 下干净：
 
 ```sh
-cargo test --test gc -- --exact <名字>          # 另有 --test far · --test weak · --test word · --test segment
+cargo test --test gc -- --exact <名字>          # 另有 --test weak · --test word · --test image
 MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --test gc -- --exact <名字>
 MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks -Zmiri-tree-borrows" cargo +nightly miri test --test gc -- --exact <名字>
 ```
@@ -285,8 +278,8 @@ MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks -Zmiri-tree-borrows"
 ## 🗺️ 路线
 
 已完成：并行暂停式回收、常驻线程池、并发标记、并发 + 惰性清扫、机会式疏散、年轻回收、老对象引用计数（减量并发处理），
-完整追踪每 16 次年轻回收才一次、并发标记顺带重新计数、单线程重新计数更便宜、同一进程里堆之间的直接引用（一起回收收跨堆的环）。
-接下来：堆本身放进 `Segment`，段文件就是堆，可以留存、复制、由任何进程打开（[设计稿](docs/heap-image.zh-CN.md)）。其他可能的：并发的年轻回收、更小的 `Slot`
+完整追踪每 16 次年轻回收才一次、并发标记顺带重新计数、单线程重新计数更便宜、文件里的堆、堆之间的指针。
+可能的下一步：多个进程同时用一个堆（[设计稿](docs/heap-image.zh-CN.md)）、并发的年轻回收、更小的 `Slot`
 （为了记住上次计入的值，现在占两个字）。
 
 ## 📜 许可

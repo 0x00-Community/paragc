@@ -37,7 +37,6 @@ The same `visit` function serves several purposes, selected by the `Tracer`:
 | --- | --- |
 | tracing | calls `Trace::trace`; each edge is marked and pushed |
 | relocating | calls `Trace::relocate`; each edge is rewritten to its forwarding address |
-| asking (cross-heap) | answers whether the type is shareable and, if so, its type number in the cross-heap |
 
 The asking mode lets the collector learn about a type from the object alone, without a type registry in the private
 heap.

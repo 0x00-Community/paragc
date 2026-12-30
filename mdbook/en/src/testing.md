@@ -9,7 +9,6 @@
 | `tests/word.rs` | `WordSlot` through full, young and concurrent collections |
 | `tests/handle.rs` | handles: objects moving under them in every young mode, old holders without a barrier, entry reuse, concurrent marking, ids turned back into handles |
 | `tests/scope.rs` | nested scopes: collecting inside a scope, carrying objects out between inner scopes |
-| `tests/far.rs` | `Far`, pinning, group collections, cross-heap cycles of private heaps |
 
 The README's verification table lists every test and what it checks. Two `compile_fail` doc tests on `Scope` check
 the borrow rules: a `ScopeLocal` used after a collection in its scope, and an object of one heap written into another's.
@@ -26,7 +25,7 @@ the borrow rules: a `ScopeLocal` used after a collection in its scope, and an ob
 | `scope.rs` | 2 | pass |
 | doc tests (README example, two `compile_fail`) | 3 | pass |
 
-clippy reports nothing, with and without `crossheap`.
+clippy reports nothing.
 
 ## Running them
 
@@ -46,8 +45,7 @@ MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks" cargo +nightly miri
 MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-ignore-leaks -Zmiri-tree-borrows" cargo +nightly miri test --test gc -- --exact <name>
 ```
 
-- Miri cannot map files. Under Miri the cross-heap region is an ordinary allocation (4 windows of 16 MiB); the tests
-  without a file run on it, and the file tests are skipped.
+- Miri cannot map files, so the tests of heaps in files (`tests/image.rs`) are left out there.
 - `-Zmiri-ignore-leaks` is needed because crossbeam-epoch's global collector still holds deferred garbage at exit.
 - At 4 collector threads Stacked Borrows reports a violation inside crossbeam-epoch itself, so tests use 2 under Miri.
   A few concurrent tests still hit it under Stacked Borrows and are clean under Tree Borrows.
