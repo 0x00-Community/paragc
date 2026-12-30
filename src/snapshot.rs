@@ -71,7 +71,7 @@ impl Snapshot {
         &self.objects
     }
 
-    /// The objects held from outside the heap: once for each [`crate::ScopeGlobal`], and each [`crate::Far`] of another heap.
+    /// The objects held from outside the heap: once for each [`crate::ScopeGlobal`].
     pub fn roots(&self) -> &[usize] {
         &self.roots
     }

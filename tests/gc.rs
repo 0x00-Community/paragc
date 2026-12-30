@@ -1232,10 +1232,10 @@ fn serial_drop_stays_on_the_caller() {
     assert_eq!(ledger.2.load(Ordering::Relaxed), 0, "some objects were finalized on another thread");
 }
 
-/// One line in size (232 data bytes + 24 header bytes = 256)
+/// One line in size (240 data bytes + 16 header bytes = 256)
 #[derive(Trace)]
 struct Line {
-    fill: [u64; 29],
+    fill: [u64; 30],
 }
 
 /// Five of them fill a line exactly (48 bytes)
@@ -1244,7 +1244,7 @@ struct Small {
     _pad: [u64; 3],
 }
 
-/// A bit over three lines (584 bytes)
+/// A bit over two lines (576 bytes)
 #[derive(Trace)]
 struct Medium {
     _pad: [u64; 70],
@@ -1267,7 +1267,7 @@ fn medium_objects_overflow_without_wasting_holes() {
     let mut heap = unsafe { Heap::new_unchecked(THREADS) };
     // Allocate line-sized objects back to back and discard one in three: after a full collection every dead one is a single-line hole (blocks 2/3 live, not evacuated)
     let lines: ScopeGlobal<'_, '_, LinesB> = heap.scope_shared(|m| {
-        let all: Vec<_> = (0..3 * HOLES).map(|_| m.alloc(Line { fill: [0; 29] })).collect();
+        let all: Vec<_> = (0..3 * HOLES).map(|_| m.alloc(Line { fill: [0; 30] })).collect();
         m.global(m.alloc(Lines { kept: all.iter().enumerate().filter(|(i, _)| i % 3 != 2).map(|(_, &l)| Slot::from(Some(l))).collect() }))
     });
     heap.collect();
@@ -1380,7 +1380,7 @@ fn shrink_keeps_objects_and_reuses_lines() {
     const HOLES: usize = if cfg!(miri) { 100 } else { 3000 };
     let mut heap = unsafe { Heap::new_unchecked(THREADS) };
     let lines: ScopeGlobal<'_, '_, LinesB> = heap.scope_shared(|m| {
-        let all: Vec<_> = (0..3 * HOLES).map(|i| m.alloc(Line { fill: [i as u64; 29] })).collect();
+        let all: Vec<_> = (0..3 * HOLES).map(|i| m.alloc(Line { fill: [i as u64; 30] })).collect();
         m.global(m.alloc(Lines { kept: all.iter().enumerate().filter(|(i, _)| i % 3 == 0).map(|(_, &l)| Slot::from(Some(l))).collect() }))
     });
     heap.shrink();

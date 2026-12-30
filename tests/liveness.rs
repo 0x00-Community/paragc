@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use paragc::{Far, GroupMember, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, SuEdge, SuMeasure, SuTrigger, Tlab, Trace, Tracer, brand};
+use paragc::{Heap, Scope, ScopeGlobal, ScopeLocal, Slot, SuEdge, SuMeasure, SuTrigger, Tlab, Trace, Tracer, brand};
 
 const LIMIT: Duration = Duration::from_secs(if cfg!(miri) { 600 } else { 60 });
 const THREADS: [NonZeroUsize; 2] = [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()];
@@ -254,35 +254,6 @@ fn a_million_links_are_marked_and_freed() {
             drop(kept);
             heap.collect();
             assert_eq!(dead.load(Ordering::Relaxed), LINKS);
-        });
-    });
-}
-
-#[derive(Trace)]
-struct Hop<'heap, 'scope> {
-    far: Far<'heap, 'scope, NodeB>,
-}
-
-/// Two heaps that point at each other are collected as a group while each is collected alone in between.
-#[test]
-fn heaps_that_hold_each_other_are_collected_in_turn() {
-    fn point(from: &mut Heap<'_>, to: &mut Heap<'_>) {
-        from.scope(|f| to.scope(|t| _ = f.alloc(Hop { far: Far::new(f, t, node(t, 1)) }).far.get(t).value));
-    }
-    ends(|threads| {
-        Heap::new(threads, |mut a| {
-            Heap::new(threads, |mut b| {
-                for _ in 0..ROUNDS {
-                    for _ in 0..50 {
-                        point(&mut a, &mut b);
-                        point(&mut b, &mut a);
-                    }
-                    a.collect();
-                    b.collect_young();
-                    Heap::collect_group(&mut [&mut a as &mut dyn GroupMember, &mut b]);
-                }
-                assert_eq!((a.effective(), b.effective()), (0, 0));
-            });
         });
     });
 }
@@ -602,7 +573,6 @@ fn a_heap_whose_marking_broke_off_is_refused() {
                         refused("a snapshot", &mut || {
                             heap.snapshot();
                         });
-                        refused("a group", &mut || Heap::collect_group(&mut [&mut heap as &mut dyn GroupMember]));
                     }
                     drop(lists);
                 });

@@ -4,7 +4,7 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::thread;
 
-use paragc::{Far, Handle, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, Snapshot, Trace, Weak, brand};
+use paragc::{Handle, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, Snapshot, Trace, Weak, brand};
 
 const THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
@@ -161,26 +161,5 @@ fn taken_while_the_heap_is_at_work() {
         kept.clear();
         heap.collect();
         assert_eq!(heap.effective(), 0, "a snapshot keeps nothing alive");
-    });
-}
-
-#[derive(Trace)]
-struct Hop<'heap, 'scope> {
-    far: Far<'heap, 'scope, LeafB>,
-}
-
-brand!(HopB = for<'heap, 'scope> Hop<'heap, 'scope>);
-
-#[test]
-fn what_another_heap_holds_is_a_root() {
-    Heap::new(THREADS, |mut target| {
-        Heap::new(THREADS, |mut holder| {
-            let hop: Root<'_, HopB> = holder.scope(|h| target.scope(|t| h.global(h.alloc(Hop { far: Far::new(h, t, t.alloc(Leaf(1))) }))));
-            assert_eq!(target.scope(|t| holder.scope(|h| h.scope_in(&hop).far.get(t).0)), 1);
-            assert_eq!(check(&mut target).roots(), [0]);
-            let own = check(&mut holder);
-            assert_eq!((own.objects().len(), own.holds(0).len()), (1, 0), "the other heap's object is not listed here");
-        });
-        assert!(check(&mut target).objects().is_empty());
     });
 }

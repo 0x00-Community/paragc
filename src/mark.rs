@@ -113,7 +113,7 @@ unsafe impl<T: Trace> WeakEdge for Option<ScopeLocal<'_, '_, T>> {
 /// How a marking treats ephemeron keys
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ephemeral {
-    /// Keys are ordinary edges (concurrent marking, group collections, release by count never gets here): conservative, entries never die
+    /// Keys are ordinary edges (concurrent marking; release by count never gets here): conservative, entries never die
     Strong,
     /// Keys are weak: unreached keys leave their entry pending for the fixpoint after the round
     Exact,
@@ -132,7 +132,7 @@ enum Key {
 enum Reach {
     /// Young objects only (a young collection: old objects are neither moved nor freed)
     Young,
-    /// Everything (full, group and concurrent collections; release by count)
+    /// Everything (full and concurrent collections; release by count)
     All,
 }
 
@@ -207,8 +207,6 @@ pub struct Tracer<'t> {
     exclusive: bool,
     /// Count logging during concurrent marking: slots rewritten by a mutator between the read and the update of a recount are logged again here (see [`Tracer::slot`])
     log: Option<&'t Injector<usize>>,
-    /// Collecting several heaps together ([`crate::Heap::collect_group`]): traced Fars report (target heap's root table, target header) here
-    group: Option<&'t Injector<(usize, usize)>>,
     /// Not visiting the object's data, only asking about its type
     #[cfg(debug_assertions)]
     asking: Option<Question>,
@@ -263,14 +261,14 @@ impl Tracer<'_> {
     ///
     /// Old objects are still released by reference count, in the background between collections. A skipped edge stays counted from the trace that first counted it
     /// (it is uncounted only when its holder is released by count, which traces everything); a container whose skipped edges move to a new holder object must not let the
-    /// old holder uncount them (for example: its trace no longer reports them). Full, group and concurrent collections trace everything and recount: false there,
+    /// old holder uncount them (for example: its trace no longer reports them). Full and concurrent collections trace everything and recount: false there,
     /// and when releasing by count.
     pub fn young(&self) -> bool {
         self.reach == Reach::Young
     }
 
     /// An ephemeron key, from `E::trace` (see [`Ephemerons`]). True: the key is alive this collection (reached already, old in a young collection, not in this heap,
-    /// or kept strongly by a concurrent marking or group collection), and its count is stuck: trace the value now with [`Tracer::weak_value`].
+    /// or kept strongly by concurrent marking), and its count is stuck: trace the value now with [`Tracer::weak_value`].
     /// False: the entry is pending, resolved later in this pause through `E::live` / `E::dead` (or, when releasing by count, nothing to do).
     pub fn weak_key<E: Ephemerons, K: WeakEdge>(&mut self, table: NonNull<E>, entry: u32, key: &K) -> bool {
         matches!(self.ephemeron_key::<E>(table, entry, key.data(), false), Key::Alive(_))
@@ -368,12 +366,6 @@ pub trait TracerInternal<'t> {
     /// Concurrent marking: the count logging queue (see [`Tracer::log`]).
     fn logging(self, log: Option<&'t Injector<usize>>) -> Self;
 
-    /// Group collection: the queue that receives Far targets.
-    fn grouping(self, group: Option<&'t Injector<(usize, usize)>>) -> Self;
-
-    /// Traced a [`crate::Far`]: reported in a group collection (the target heap continues marking); otherwise nothing (the target heap's entry is a root).
-    fn far(&mut self, table: usize, header: *const Header);
-
     /// Relocating mode (evacuating collections): objects taken from the queue go through `relocate` instead of `trace`.
     fn relocating(&self) -> bool;
 
@@ -438,7 +430,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
             listing: None,
             exclusive: false,
             log: None,
-            group: None,
             #[cfg(debug_assertions)]
             asking: None,
             ephemeral: Ephemeral::Strong,
@@ -474,17 +465,6 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     fn logging(mut self, log: Option<&'t Injector<usize>>) -> Self {
         self.log = log;
         self
-    }
-
-    fn grouping(mut self, group: Option<&'t Injector<(usize, usize)>>) -> Self {
-        self.group = group;
-        self
-    }
-
-    fn far(&mut self, table: usize, header: *const Header) {
-        if let Some(group) = self.group {
-            group.push((table, header.expose_provenance()));
-        }
     }
 
     fn relocating(&self) -> bool {
@@ -555,7 +535,7 @@ impl<'t> TracerInternal<'t> for Tracer<'t> {
     fn forward(&mut self, header: *const Header, no_edges: bool) -> *const Header {
         // SAFETY: header comes from this heap's ScopeLocal / roots, the object is alive
         let h = unsafe { &*header };
-        // Objects already marked in place this round are not moved (young objects pointed to directly from old objects or from another heap are marked in place first during young evacuation)
+        // Objects already marked in place this round are not moved (young objects pointed to directly from old objects are marked in place first during young evacuation)
         if let Some(copier) = self.copier.as_deref_mut()
             && !h.is_large()
             && Block::containing(header.cast()).is_evacuating()
@@ -929,8 +909,6 @@ pub struct Marking<'g> {
     count: Option<bool>,
     /// Concurrent marking: the count logging queue (slots rewritten by a mutator during a recount are logged again)
     log: Option<&'g Injector<usize>>,
-    /// Group collection: traced Fars are reported here
-    group: Option<&'g Injector<(usize, usize)>>,
     /// Young evacuation ([`crate::YoungEvacuation::Full`]): worker 0 rewrites these remembered slots to the moved addresses
     slots: &'g [usize],
     /// Young evacuation: worker 0 moves the objects of these handle entries like roots (the entries themselves are rewritten after marking)
@@ -948,7 +926,7 @@ unsafe impl Sync for Marking<'_> {}
 
 impl<'g> Marking<'g> {
     pub fn new(workers: usize, types: &'g Types, epoch: u32, grey: &'g Injector<usize>) -> Self {
-        Self { crew: Crew::new(workers, grey), types, epoch, copiers: Vec::new(), roots: None, count: None, log: None, group: None, slots: &[], handles: None, ephemeral: Ephemeral::Strong, reach: Reach::All, pending: (0..workers).map(|_| CachePadded::new(UnsafeCell::new(Vec::new()))).collect() }
+        Self { crew: Crew::new(workers, grey), types, epoch, copiers: Vec::new(), roots: None, count: None, log: None, slots: &[], handles: None, ephemeral: Ephemeral::Strong, reach: Reach::All, pending: (0..workers).map(|_| CachePadded::new(UnsafeCell::new(Vec::new()))).collect() }
     }
 
     /// Ephemeron keys are weak (stop-the-world full and young collections): after marking, a fixpoint resolves the entries left pending ([`Marking::run`]).
@@ -979,12 +957,6 @@ impl<'g> Marking<'g> {
     /// Concurrent marking: the count logging queue.
     pub fn logging(mut self, log: &'g Injector<usize>) -> Self {
         self.log = Some(log);
-        self
-    }
-
-    /// Collecting several heaps together: traced Fars are reported to `group`.
-    pub fn grouping(mut self, group: &'g Injector<(usize, usize)>) -> Self {
-        self.group = Some(group);
         self
     }
 
@@ -1074,7 +1046,7 @@ impl<'g> Marking<'g> {
             // SAFETY: worker id 0's copy buffer, on the calling thread, between rounds
             let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
             let found = {
-                let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
+                let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log);
                 t.ephemeral = self.ephemeral;
                 t.reach = self.reach;
                 for p in live {
@@ -1118,7 +1090,7 @@ impl<'g> Marking<'g> {
         let mut copier = self.copiers.first().and_then(|c| unsafe { (*c.get()).take() });
         let done = {
             // Counting as in the parallel round (atomic increments): the info word is shared with other bits
-            let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log).grouping(self.group);
+            let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, false).logging(self.log);
             t.ephemeral = self.ephemeral;
             t.reach = self.reach;
             if !again {
@@ -1139,7 +1111,7 @@ impl<'g> Marking<'g> {
         let mut copier = self.copiers.get(me).and_then(|c| unsafe { (*c.get()).take() });
         {
             // With a single worker nobody else changes counts (mutators do not touch counts, and the decrement queue is empty now)
-            let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log).grouping(self.group);
+            let mut t = Tracer::new(&local, self.types, self.epoch, copier.as_mut()).counting(self.count, self.crew.len() == 1).logging(self.log);
             t.ephemeral = self.ephemeral;
             t.reach = self.reach;
             if me == 0 && !rooted {

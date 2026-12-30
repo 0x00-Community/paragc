@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use paragc::{ExternalCharge, Far, GroupMember, Handle, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, SuUsage, Trace, Tracer, Weak, brand};
+use paragc::{ExternalCharge, Handle, Heap, Scope, ScopeGlobal, ScopeLocal, Slot, SuUsage, Trace, Tracer, Weak, brand};
 
 const THREADS: NonZeroUsize = NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
 const ROUNDS: usize = if cfg!(miri) { 3 } else { 40 };
@@ -186,38 +186,6 @@ fn threads() {
                 });
             }
         });
-    });
-}
-
-#[derive(Trace)]
-struct Hop<'heap, 'scope> {
-    tag: Tag,
-    far: Option<Far<'heap, 'scope, NodeB>>,
-}
-
-brand!(HopB = for<'heap, 'scope> Hop<'heap, 'scope>);
-
-#[test]
-fn references_between_heaps() {
-    let count = Count::default();
-    Heap::new(THREADS, |mut target| {
-        for i in 0..ROUNDS {
-            Heap::new(THREADS, |mut holder| {
-                holder.scope(|h| {
-                    target.scope(|t| {
-                        for _ in 0..PER_ROUND / 8 {
-                            let _ = h.alloc(Hop { tag: count.tag(), far: Some(Far::new(h, t, node(t, &count))) });
-                        }
-                    });
-                });
-                // Half the time the holders die by a collection, half with their heap
-                if i % 2 == 0 {
-                    Heap::collect_group(&mut [&mut holder as &mut dyn GroupMember, &mut target]);
-                }
-            });
-            target.shrink();
-            assert_eq!((count.alive(), target.effective()), (0, 0), "round {i}");
-        }
     });
 }
 

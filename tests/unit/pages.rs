@@ -89,6 +89,23 @@ fn threads_never_get_the_same_block() {
     }
 }
 
+/// With no whole chunk left single blocks are handed out, and only those that are free: not the rest of the word they are in.
+#[test]
+fn the_last_blocks_are_not_handed_out_twice() {
+    let pages = Pages::default();
+    let words = pages.memory.size() / CHUNK;
+    // Everything but the first block of the last word
+    let last = (words - 1) * PER_WORD;
+    for word in &pages.used.0[..words] {
+        word.store(u64::MAX, Ordering::Relaxed);
+    }
+    pages.used.0[words - 1].store(u64::MAX << 1, Ordering::Relaxed);
+    pages.memory.commit(last * BLOCK, CHUNK).unwrap();
+    pages.grown.store(words, Ordering::Relaxed);
+    assert_eq!(pages.take_block(), Some(pages.block(last)));
+    assert_eq!(pages.take_block(), None, "the others are in use");
+}
+
 #[test]
 fn a_run_longer_than_the_stretch_is_refused() {
     let pages = Pages::default();

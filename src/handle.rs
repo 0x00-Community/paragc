@@ -1,4 +1,4 @@
-//! Pointers and handles: [`ScopeLocal`] / [`Slot`] / [`ScopeGlobal`] / [`Weak`] / [`Far`].
+//! Pointers and handles: [`ScopeLocal`] / [`Slot`] / [`ScopeGlobal`] / [`Weak`].
 //!
 //! The heap pointer [`ScopeLocal`] and the atomic pointer slot [`Slot`].
 //!
@@ -7,14 +7,6 @@
 //!
 //! The root table is an append-only array of slots: new roots take a slot inside a scope (reusing freed slots first), and dropping a handle clears its slot and returns the index.
 //! Free slots are compacted into a read-only array only during collection (no mutators), and scopes take them with an atomic cursor, so it is lock free with no ABA.
-//!
-//! Cross-heap references [`Far`]: within one process, an object of one heap points directly at an object of another heap, with no copying and no indirection table.
-//!
-//! - Creating one takes a slot in the target heap's root table (also its entry table) and records the holder heap; the slot is returned when the holding object is finalized.
-//!   When the target heap collects on its own the entry is a root, and the block holding the entry object is not evacuated (the other heap stores a direct pointer that cannot be rewritten).
-//! - The brand `'a` is the holder heap's scope brand: a `Far` can only be put into that heap's objects and cannot escape the scope.
-//! - Reading takes the target heap's [`Scope`]: proof of being inside the target heap's scope right now (the object is neither swept nor moved).
-//! - Cycles across heaps (A's object points to B through a Far and B's points back) cannot be reclaimed by single collections; collect them together with [`crate::Heap::collect_group`].
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::marker::PhantomData;
@@ -451,17 +443,12 @@ macro_rules! brand {
     };
 }
 
-/// A root slot: the object header pointer (null when free) + the holder.
+/// A root slot: the object header pointer (null when free).
 #[derive(Default)]
-#[repr(C)]
+#[repr(transparent)]
 pub struct Entry {
     ptr: AtomicPtr<Header>,
-    /// The heap holding this root (the identity of the heap the [`crate::Far`] lives in); [`NO_HOLDER`] for a plain [`ScopeGlobal`]
-    holder: AtomicUsize,
 }
-
-/// [`Entry::holder`]: belongs to no heap (a plain [`ScopeGlobal`])
-pub const NO_HOLDER: usize = 0;
 
 impl Entry {
     pub fn load(&self) -> *mut Header {
@@ -473,7 +460,7 @@ impl Entry {
     }
 }
 
-/// The root table, which is also the heap's entry table: objects pointed to directly from other heaps through [`crate::Far`] each take a slot here, recording the holder.
+/// A table of slots that hold objects: the roots, the weak references, or the handles of a heap.
 #[derive(Default)]
 pub struct RootTable {
     /// One slot per root
@@ -484,10 +471,6 @@ pub struct RootTable {
     ready: UnsafeCell<Vec<usize>>,
     /// Next index of ready not yet taken
     cursor: AtomicUsize,
-    /// Weak tables: (slot, incarnation) of notifying slots cleared by a collection, for [`Scope::take_cleared`]
-    cleared: PushList<(usize, usize)>,
-    /// Weak tables: the last incarnation handed to a notifying slot (kept in its holder word; 0 = not notifying)
-    incarnations: AtomicUsize,
 }
 
 // SAFETY: ready changes only during collection (heap held exclusively, no mutators) and is read only during a scope; the rest are atomics / lock-free structures
@@ -496,19 +479,17 @@ unsafe impl Sync for RootTable {}
 unsafe impl Send for RootTable {}
 
 impl RootTable {
-    /// Take a slot for `header` (only inside one of this heap's scopes). `holder`: the holder heap, [`NO_HOLDER`] for a plain root.
-    pub fn claim(&self, header: *const Header, holder: usize) -> usize {
+    /// Take a slot for `header` (only inside one of this heap's scopes).
+    pub fn claim(&self, header: *const Header) -> usize {
         // SAFETY: ready does not change during a scope
         let ready = unsafe { &*self.ready.get() };
         let i = self.cursor.fetch_add(1, Ordering::AcqRel);
         match ready.get(i).and_then(|&slot| self.slots.get(slot).map(|s| (slot, s))) {
             Some((slot, s)) => {
-                // Write the holder before publishing the pointer: readers read the pointer (Acquire) before the holder
-                s.holder.store(holder, Ordering::Relaxed);
                 s.store(header.cast_mut());
                 slot
             }
-            None => self.slots.push(Entry { ptr: AtomicPtr::new(header.cast_mut()), holder: AtomicUsize::new(holder) }),
+            None => self.slots.push(Entry { ptr: AtomicPtr::new(header.cast_mut()) }),
         }
     }
 
@@ -518,34 +499,12 @@ impl RootTable {
 
     /// A handle is dropped: clear the slot and return its index (at any time, on any thread).
     pub fn release(&self, i: usize) {
-        let slot = self.slot(i);
-        slot.store(null_mut());
-        // Weak tables: a dropped slot no longer notifies (its clears logged earlier are skipped by take_cleared)
-        slot.holder.store(NO_HOLDER, Ordering::Relaxed);
+        self.slot(i).store(null_mut());
         self.returned.push(i);
-    }
-
-    /// A weak table: a fresh incarnation for a notifying slot (never [`NO_HOLDER`]).
-    fn incarnation(&self) -> usize {
-        loop {
-            let n = self.incarnations.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            if n != NO_HOLDER {
-                return n;
-            }
-        }
-    }
-
-    /// A weak table: the slot `i` was cleared by a collection (no mutators); notifying slots are logged.
-    fn cleared(&self, i: usize, slot: &Entry) {
-        let incarnation = slot.holder.load(Ordering::Relaxed);
-        if incarnation != NO_HOLDER {
-            self.cleared.push((i, incarnation));
-        }
     }
 
     /// Evacuating collections: hand each root to `f` (mark, moving if needed) and change it to the new address returned.
     /// Handles may be dropped on other threads meanwhile (clearing the slot), hence the CAS: a cleared slot is not written back.
-    /// Blocks holding entry objects (pointed to directly from other heaps) were taken off evacuation beforehand ([`RootTable::pinned`]), so they do not move.
     pub fn relocate(&self, mut f: impl FnMut(*const Header) -> *const Header) {
         for slot in self.slots.iter() {
             let old = slot.load();
@@ -559,33 +518,11 @@ impl RootTable {
         }
     }
 
-    /// Hand each object pointed to directly from another heap to `f`. SAFETY (caller): no mutators.
-    pub unsafe fn pinned(&self, mut f: impl FnMut(*const Header)) {
-        for slot in self.slots.iter() {
-            let p = slot.load();
-            if !p.is_null() && slot.holder.load(Ordering::Relaxed) != NO_HOLDER {
-                f(p.cast_const());
-            }
-        }
-    }
-
     /// During collection: compact the free slots and return every root. SAFETY (caller): no mutators (heap held exclusively).
     pub unsafe fn settle(&self) -> Vec<*const Header> {
         // SAFETY: see above
-        unsafe { self.settle_outside(|_| false) }
-    }
-
-    /// As [`RootTable::settle`], but entries whose holder satisfies `inside` are not roots (Fars in the heaps collected together, whose liveness tracing decides).
-    pub unsafe fn settle_outside(&self, inside: impl Fn(usize) -> bool) -> Vec<*const Header> {
-        // SAFETY: see settle
         unsafe { self.recycle() };
-        self.slots
-            .iter()
-            .filter_map(|s| {
-                let p = s.load();
-                (!p.is_null() && !inside(s.holder.load(Ordering::Relaxed))).then_some(p.cast_const())
-            })
-            .collect()
+        self.entries().collect()
     }
 
     /// Merge returned slot indexes into the reusable ones (dropping the ones taken). SAFETY (caller): no mutators.
@@ -629,7 +566,7 @@ impl RootTable {
     pub unsafe fn clear_unreached(&self, epoch: u32, parity: bool) {
         // SAFETY: see above
         unsafe { self.recycle() };
-        for (i, slot) in self.slots.iter().enumerate() {
+        for slot in self.slots.iter() {
             let old = slot.load();
             if old.is_null() {
                 continue;
@@ -640,20 +577,8 @@ impl RootTable {
                 unsafe { &*new }.rc_stick(parity);
             }
             let new = new.map_or(null_mut(), <*const Header>::cast_mut);
-            if !core::ptr::eq(old, new) && slot.ptr.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok() && new.is_null() {
-                self.cleared(i, slot);
-            }
-        }
-    }
-
-    /// After a group collection: entries whose holder satisfies `inside` and whose target was not marked — the Far holding it is dead (live Fars were traced and marked their targets) —
-    /// are cleared, so the next collection does not use them as roots and touch reclaimed objects before the holder sweeps that Far. SAFETY (caller): no mutators.
-    pub unsafe fn clear_dead(&self, inside: impl Fn(usize) -> bool, epoch: u32) {
-        for slot in self.slots.iter() {
-            let p = slot.load();
-            // SAFETY: every non-null slot holds an object of this heap; the collection has not swept, so the memory is there
-            if !p.is_null() && inside(slot.holder.load(Ordering::Relaxed)) && !unsafe { &*p }.is_marked(epoch) {
-                let _ = slot.ptr.compare_exchange(p, null_mut(), Ordering::AcqRel, Ordering::Relaxed);
+            if !core::ptr::eq(old, new) {
+                let _ = slot.ptr.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire);
             }
         }
     }
@@ -840,7 +765,7 @@ impl<'heap, 'life> Scope<'heap, 'life> {
         'outer: 'life,
     {
         let table = self.heap().roots().clone();
-        let slot = table.claim(v.header(), NO_HOLDER);
+        let slot = table.claim(v.header());
         ScopeGlobal { table, slot, _brand: PhantomData }
     }
 
@@ -862,7 +787,7 @@ impl<'heap, 'life> Scope<'heap, 'life> {
 /// A weak handle: keeps nothing alive; once the object is collected [`Scope::upgrade`] gives None. Like [`ScopeGlobal`] it carries no `'scope`, so it can be stored anywhere
 /// (including inside heap objects) and passed across threads. Create it with [`Scope::weak`].
 ///
-/// Every collection (full, young, the end of concurrent marking, group) clears weak references to unmarked targets after marking and before sweeping, and rewrites moved ones to the new address;
+/// Every collection (full, young, the end of concurrent marking) clears weak references to unmarked targets after marking and before sweeping, and rewrites moved ones to the new address;
 /// so within any scope a weak reference is either empty or points at a live object.
 /// A young object without strong references dies at the next young collection; an old one (its count stuck by the weak reference, see [`crate::Heap::collect_young`]) waits for a full collection.
 pub struct Weak<'heap, B: Brand> {
@@ -877,18 +802,6 @@ impl<B: Brand> Weak<'_, B> {
     pub fn is_cleared(&self) -> bool {
         self.table.slot(self.slot).load().is_null()
     }
-
-    /// Its identity among the heap's live weak references, as reported by [`Scope::take_cleared`] (for one made with [`Scope::weak_notify`]).
-    pub fn id(&self) -> WeakId {
-        WeakId { slot: self.slot, incarnation: self.table.slot(self.slot).holder.load(Ordering::Relaxed) }
-    }
-}
-
-/// Identifies a [`Weak`] while it exists ([`Weak::id`], [`Scope::take_cleared`]); ids of dropped weak references may be reused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WeakId {
-    slot: usize,
-    incarnation: usize,
 }
 
 impl<B: Brand> Drop for Weak<'_, B> {
@@ -910,27 +823,8 @@ impl<'heap> Scope<'heap, '_> {
     /// weak references first. Counts stick when each pause processes the weak table, before the decrements computed in that pause, so it is not released by count before then.
     pub fn weak<'s, B: Brand>(&'s self, gc: ScopeLocal<'heap, 's, B::Of<'heap, 's>>) -> Weak<'heap, B> {
         let table = self.heap().weaks().clone();
-        let slot = table.claim(gc.header(), NO_HOLDER);
+        let slot = table.claim(gc.header());
         Weak { table, slot, _brand: PhantomData }
-    }
-
-    /// As [`Scope::weak`], and the collection that clears it reports it to [`Scope::take_cleared`] (dropping it reports nothing).
-    pub fn weak_notify<'s, B: Brand>(&'s self, gc: ScopeLocal<'heap, 's, B::Of<'heap, 's>>) -> Weak<'heap, B> {
-        let table = self.heap().weaks().clone();
-        let incarnation = table.incarnation();
-        let slot = table.claim(gc.header(), incarnation);
-        Weak { table, slot, _brand: PhantomData }
-    }
-
-    /// Hand `f` the id of each [`Scope::weak_notify`] reference cleared by collections since the last call, once each; ones already dropped are skipped.
-    pub fn take_cleared(&self, mut f: impl FnMut(WeakId)) {
-        let table = self.heap().weaks();
-        for (slot, incarnation) in table.cleared.take() {
-            let entry = table.slot(slot);
-            if entry.load().is_null() && entry.holder.load(Ordering::Relaxed) == incarnation {
-                f(WeakId { slot, incarnation });
-            }
-        }
     }
 
     /// The object a weak reference points at; None once collected. An object obtained during concurrent marking counts as referenced (it gets marked) and does not die this round.
@@ -944,65 +838,5 @@ impl<'heap> Scope<'heap, '_> {
         self.reached(header);
         // SAFETY: non-null slots of the weak table point at live objects (each collection clears the dead before sweeping), of the type B it was created with
         Some(unsafe { ScopeLocal::from_data(Header::data(header).cast()) })
-    }
-}
-
-/// A direct pointer to an object in another heap, stored in an object of the holder heap (`'heap`, `'scope` are the holder's).
-pub struct Far<'heap, 'scope, B: Brand> {
-    /// The target heap's root table: the slot taken lives here; the Arc makes returning the slot safe even when the target heap is dropped first
-    table: Arc<RootTable>,
-    slot: usize,
-    /// The target object's header (entry objects are not evacuated, so it does not change)
-    ptr: NonNull<Header>,
-    _brand: Branded<'heap, 'scope, B>,
-}
-
-// SAFETY: only shared references to B::Of are given out, and B::Of: Trace requires Send + Sync; the root table is thread safe
-unsafe impl<B: Brand> Send for Far<'_, '_, B> {}
-// SAFETY: as above
-unsafe impl<B: Brand> Sync for Far<'_, '_, B> {}
-
-impl<'heap, 'scope, B: Brand> Far<'heap, 'scope, B> {
-    /// `holder`: the holder heap (this Far goes into one of its objects); `target`: the heap containing `gc`, which must differ (edges within a heap use [`crate::Slot`]).
-    pub fn new<'t, 'b>(holder: &'scope Scope<'heap, '_>, target: &'b Scope<'t, '_>, gc: ScopeLocal<'t, 'b, B::Of<'t, 'b>>) -> Self {
-        assert!(holder.heap().id() != target.heap().id(), "edges within one heap use Slot, not Far");
-        let table = target.heap().roots().clone();
-        let slot = table.claim(gc.header(), holder.heap().id());
-        // SAFETY: a ScopeLocal's header is non-null
-        let ptr = unsafe { NonNull::new_unchecked(gc.header().cast_mut()) };
-        Self { table, slot, ptr, _brand: PhantomData }
-    }
-
-    /// The target object; `m` must be the target heap's mutator.
-    pub fn get<'t, 'b>(&self, m: &'b Scope<'t, '_>) -> ScopeLocal<'t, 'b, B::Of<'t, 'b>> {
-        assert!(Arc::ptr_eq(&self.table, m.heap().roots()), "this Far does not point into this heap");
-        // SAFETY: the slot keeps the object alive and entry objects do not move; m proves we are inside the target heap's scope; B is the same as at creation
-        unsafe { ScopeLocal::from_data(Header::data(self.ptr.as_ptr()).cast()) }
-    }
-
-    /// Whether the target object is in `heap`.
-    pub fn points_into(&self, heap: &Heap<'_>) -> bool {
-        Arc::ptr_eq(&self.table, heap.roots())
-    }
-
-    fn report(&self, t: &mut Tracer<'_>) {
-        t.far(Arc::as_ptr(&self.table).addr(), self.ptr.as_ptr());
-    }
-}
-
-impl<B: Brand> Drop for Far<'_, '_, B> {
-    fn drop(&mut self) {
-        self.table.release(self.slot);
-    }
-}
-
-// SAFETY: no edges into the holder heap; in a group collection the target is reported to the collector
-unsafe impl<B: Brand> Trace for Far<'_, '_, B> {
-    fn trace(&self, t: &mut Tracer<'_>) {
-        self.report(t);
-    }
-
-    fn relocate(&mut self, t: &mut Tracer<'_>) {
-        self.report(t);
     }
 }

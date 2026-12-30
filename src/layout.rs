@@ -459,11 +459,6 @@ impl Block {
         self.meta().evacuate.store(true, Ordering::Relaxed);
     }
 
-    /// Do not evacuate this block (it holds objects pointed to directly from another heap); returns true if it was going to be evacuated.
-    pub fn pin(self) -> bool {
-        self.meta().evacuate.swap(false, Ordering::Relaxed)
-    }
-
     pub fn is_evacuating(self) -> bool {
         self.meta().evacuate.load(Ordering::Relaxed)
     }

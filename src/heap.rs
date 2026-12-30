@@ -23,7 +23,7 @@ use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::CachePadded;
 
 use crate::Handle;
-use crate::handle::{HandleInternal, Invariant, LOGGED, NO_HOLDER, REMEMBERED, RawSlot, RootTable, ScopeLocalInternal, Tag};
+use crate::handle::{HandleInternal, Invariant, LOGGED, REMEMBERED, RawSlot, RootTable, ScopeLocalInternal, Tag};
 use crate::layout::Core;
 use crate::layout::{BLOCK, Block, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
 use crate::mark::Marking;
@@ -97,7 +97,7 @@ pub struct Heap<'heap> {
     /// Weak table: slots of [`crate::Weak`] (not roots; every collection clears the unmarked ones after marking)
     weaks: Arc<RootTable>,
     /// Handle table: one entry per object allocated with [`Scope::alloc_handle`], holding its current header. [`crate::Handle`]s point at the entry, so moving the object
-    /// rewrites only the entry. Entries are roots in young collections and in the snapshot of concurrent marking; full and group collections trace them through the handles held by objects,
+    /// rewrites only the entry. Entries are roots in young collections and in the snapshot of concurrent marking; full collections trace them through the handles held by objects,
     /// and entries whose object died are cleared and reused
     handles: RootTable,
     /// Bytes newly taken since the last collection (counted by blocks / large objects)
@@ -135,7 +135,7 @@ pub struct Heap<'heap> {
 pub enum YoungEvacuation {
     /// Do not move: surviving young objects are promoted in place
     Off,
-    /// Default. Objects pointed to directly by old objects (targets of remembered slots) or from other heaps through [`crate::Far`] are promoted in place, the rest move:
+    /// Default. Objects pointed to directly by old objects (targets of remembered slots) are promoted in place, the rest move:
     /// moved objects are referenced only by young objects and roots, which are all relocated (`Trace::relocate`), so not a byte of an old object changes
     #[default]
     SkipRemembered,
@@ -218,8 +218,6 @@ pub enum CollectionKind {
     Young,
     /// Full (stop-the-world, or the end of concurrent marking)
     Full,
-    /// [`Heap::collect_group`]
-    Group,
 }
 
 impl Heap<'_> {
@@ -805,15 +803,10 @@ impl<'heap> Heap<'heap> {
                 }
             }
             self.blocks.extend(young);
-            // Young objects pointed to directly from other heaps are marked in place first (not moved)
-            let mut pinned = Vec::new();
-            // SAFETY: no mutators
-            unsafe { self.roots.pinned(|h| pinned.push(h)) };
-            Marking::seed(&self.pages.types, &self.grey, &pinned, epoch);
             let slots: &[usize] = if mode == YoungEvacuation::Full {
                 &remembered
             } else {
-                // Objects pointed to directly by old objects are marked in place too
+                // Objects pointed to directly by old objects are marked in place first (not moved)
                 Marking::seed_slots(&self.pages.types, &self.grey, &remembered, epoch);
                 &[]
             };
@@ -979,20 +972,7 @@ impl<'heap> Heap<'heap> {
         // Swept available blocks unused since: without concurrent marking, the sparse ones are picked for evacuation and the rest become destinations
         let available = self.take_available();
         let targets = Injector::new();
-        let mut evacuate = if marking == 0 { Self::pick_evacuation(&available, &targets) } else { 0 };
-        if evacuate > 0 {
-            // Objects pointed to directly from other heaps must not move: their blocks are taken off evacuation and become destinations. This must happen before marking starts,
-            // otherwise another worker might reach the object through an edge inside the heap first and move it
-            let mut pin = |h: *const Header| {
-                // SAFETY: entries point at live objects of this heap
-                if !unsafe { &*h }.is_large() && Block::containing(h.cast()).pin() {
-                    evacuate -= 1;
-                    targets.push(Block::containing(h.cast()));
-                }
-            };
-            // SAFETY: no mutators
-            unsafe { self.roots.pinned(&mut pin) };
-        }
+        let evacuate = if marking == 0 { Self::pick_evacuation(&available, &targets) } else { 0 };
         // Black objects from concurrent marking: marked but never scanned, so they go on the grey queue for the final marking to scan once (only for counting)
         for addr in Self::drain(&self.black) {
             self.grey.push(addr);
@@ -1083,86 +1063,6 @@ impl<'heap> Heap<'heap> {
         self.last = Some(kind);
     }
 
-    /// Fully collect several heaps together, reclaiming cycles across heaps (A's object points to B through a [`crate::Far`] and B's points back; in single collections each other's entries are roots).
-    ///
-    /// Fars held by heaps of the group are not roots: each heap marks from its own [`crate::ScopeGlobal`]s (and Fars held from outside the group), and a traced Far hands its target to the target heap
-    /// to continue marking until nothing new appears; an unmarked entry means the Far holding it is dead, so it is cleared. No evacuation. On return dead objects are finalized.
-    /// Heaps with concurrent marking in progress finish it on their own first.
-    pub fn collect_group(heaps: &mut [&mut dyn GroupMember]) {
-        let mut heaps: Vec<&mut Heap<'static>> = heaps.iter_mut().map(|h| h.member()).collect();
-        let heaps = &mut heaps[..];
-        for h in heaps.iter() {
-            h.check_whole();
-        }
-        for h in heaps.iter_mut() {
-            if *h.marking.get_mut() != 0 {
-                h.finish_marking();
-            }
-            h.sweep_concurrently();
-        }
-        let ids: Vec<usize> = heaps.iter().map(|h| h.id()).collect();
-        let inside = |holder: usize| ids.contains(&holder);
-        let mut epochs = Vec::with_capacity(heaps.len());
-        for h in heaps.iter_mut() {
-            h.begin_full(false);
-            drop(h.take_available());
-            let epoch = h.next_epoch();
-            // SAFETY: &mut ⇒ no mutators
-            let roots = unsafe { h.roots.settle_outside(inside) };
-            Marking::seed(&h.pages.types, &h.grey, &roots, epoch);
-            epochs.push(epoch);
-        }
-        let found = Injector::new();
-        loop {
-            for (h, &epoch) in heaps.iter().zip(&epochs) {
-                if h.grey.is_empty() {
-                    continue;
-                }
-                let team = h.pool.team(h.blocks.len() + h.large.len());
-                Marking::new(team.len(), &h.pages.types, epoch, &h.grey).counting(Some(h.rc_parity.load(Ordering::Acquire))).grouping(&found).run(&team);
-            }
-            for (table, header) in Self::drain(&found) {
-                // Heaps outside the group are not part of this collection; their entries are their own roots, nothing to do
-                if let Some(j) = ids.iter().position(|&id| id == table) {
-                    Marking::seed(&heaps[j].pages.types, &heaps[j].grey, &[core::ptr::with_exposed_provenance(header)], epochs[j]);
-                }
-            }
-            if heaps.iter().all(|h| h.grey.is_empty()) {
-                break;
-            }
-        }
-        for (h, &epoch) in heaps.iter_mut().zip(&epochs) {
-            // SAFETY: no mutators; sweeping has not started
-            unsafe { h.roots.clear_dead(inside, epoch) };
-            // SAFETY: as above
-            unsafe { h.weaks.clear_unreached(epoch, *h.rc_parity.get_mut()) };
-            // SAFETY: as above
-            unsafe { h.handles.reap(epoch, *h.rc_parity.get_mut()) };
-            h.end_full(epoch, (0, 0));
-            h.last = Some(CollectionKind::Group);
-        }
-        for h in heaps.iter() {
-            h.sweep_concurrently();
-        }
-    }
-}
-
-/// A heap of any brand, for [`Heap::collect_group`]. Implemented only by [`Heap`].
-pub trait GroupMember: Sealed {
-    #[doc(hidden)]
-    fn member(&mut self) -> &mut Heap<'static>;
-}
-
-/// Keeps [`GroupMember`] implemented by this crate only: the trait lives in a private module and is not exported.
-pub trait Sealed {}
-
-impl Sealed for Heap<'_> {}
-
-impl GroupMember for Heap<'_> {
-    fn member(&mut self) -> &mut Heap<'static> {
-        // SAFETY: the brand is a phantom lifetime; a group collection uses no branded handle, and the reference does not outlive the call
-        unsafe { &mut *(&raw mut *self).cast::<Heap<'static>>() }
-    }
 }
 
 /// Operations for this crate only: the trait lives in a private module and is not exported, so it is unreachable outside the crate.
@@ -1173,7 +1073,7 @@ pub trait HeapInternal {
 
     fn handles(&self) -> &RootTable;
 
-    /// The heap's identity: the address of its root table (the heap itself may move); never [`crate::handle::NO_HOLDER`].
+    /// The heap's identity: the address of its root table (the heap itself may move).
     fn id(&self) -> usize;
 }
 
@@ -1672,7 +1572,7 @@ impl<'heap> Scope<'heap, '_> {
     /// An entry in the private handle table for a new object.
     fn handle_for<'s, T: Trace + 's>(&'s self, gc: ScopeLocal<'heap, 's, T>) -> Handle<'heap, 's, T> {
         let table = self.heap().handles();
-        let entry = table.slot(table.claim(gc.header(), NO_HOLDER));
+        let entry = table.slot(table.claim(gc.header()));
         // SAFETY: the entry lives in the heap's handle table (a segmented vector, never moved) and now holds this object
         unsafe { Handle::from_entry(entry) }
     }

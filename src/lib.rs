@@ -14,8 +14,8 @@ mod sweep;
 mod sync;
 mod types;
 
-pub use handle::{Brand, Far, Handle, HandleSlot, RAW_TAG, ScopeGlobal, ScopeLocal, Slot, WORD_PAYLOAD, WORD_POINTER_MIN, Weak, WeakId, WordSlot, word_pointer};
-pub use heap::{AllocError, CollectionKind, GroupMember, Heap, Scope, Stats, Tlab, YoungEvacuation};
+pub use handle::{Brand, Handle, HandleSlot, RAW_TAG, ScopeGlobal, ScopeLocal, Slot, WORD_PAYLOAD, WORD_POINTER_MIN, Weak, WordSlot, word_pointer};
+pub use heap::{AllocError, CollectionKind, Heap, Scope, Stats, Tlab, YoungEvacuation};
 pub use layout::MAX_OBJECT;
 pub use mark::{Ephemerons, Trace, Tracer, WeakEdge};
 pub use paragc_macros::Trace;

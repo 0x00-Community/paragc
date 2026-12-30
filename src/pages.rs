@@ -199,7 +199,9 @@ impl Pages {
                 self.first_free.fetch_min(i / PER_WORD, Ordering::Relaxed);
                 return Some(i);
             }
-            let to = grown + n.div_ceil(PER_WORD);
+            // The first chunk begins with the reserved blocks, so a run that needs a whole word starts behind it
+            let from = if grown == 0 && n > PER_WORD - RESERVED.count_ones() as usize { 1 } else { grown };
+            let to = from + n.div_ceil(PER_WORD);
             if to * CHUNK > self.memory.size() {
                 return None;
             }
@@ -218,12 +220,12 @@ impl Pages {
             self.memory.reuse(p, BLOCK);
             return Some(p);
         }
-        let first = self.claim(PER_WORD).or_else(|| self.claim(1))?;
-        // A whole chunk unless it was the last block to be had
-        if first % PER_WORD == 0 && self.used.0[first / PER_WORD].load(Ordering::Relaxed) == u64::MAX {
-            for i in 1..PER_WORD {
-                self.free.push(self.block(first + i).as_ptr().expose_provenance());
-            }
+        let Some(first) = self.claim(PER_WORD) else {
+            // No whole chunk is left: single blocks between the runs
+            return self.claim(1).map(|i| self.block(i));
+        };
+        for i in 1..PER_WORD {
+            self.free.push(self.block(first + i).as_ptr().expose_provenance());
         }
         Some(self.block(first))
     }
