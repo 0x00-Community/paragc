@@ -11,7 +11,7 @@ paragc 的几种 Handle，区别在于**属于哪个堆**、**有效多久**，�
 | `HandleSlot<'heap, 'scope, T>` | 堆对象的字段 | 是，作为一条边 | 堆对象里 |
 | `ScopeGlobal<'heap, 'life, B>` | drop 之前，在它所属的 scope 以内；堆自己的 `'life = 'heap` | 是 | 任何地方、任何线程 |
 | `Weak<'heap, B>` | drop 之前 | 否 | 任何地方、任何线程 |
-| `Fat<B>` | 8 字节：堆的编号加表项号 | 否 | 别的堆、别的进程、文件里（[详见](files.md)） |
+| `Fat<B>` | 12 字节：堆的编号、表项号、第几次使用 | 否 | 别的堆、别的进程、文件里（[详见](files.md)） |
 
 ## Handle：搬动后不变的身份
 

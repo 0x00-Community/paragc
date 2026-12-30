@@ -430,7 +430,7 @@ fn fat_pointers_say_which_heap() {
         let name = all[12_345];
         (all.iter().step_by(345).map(|&n| s.global::<NameB>(n)).chain([s.global::<NameB>(name)]).collect::<Vec<_>>(), s.fat::<NameB>(name), s.fat::<CountedB>(s.alloc(Counted(Arc::clone(&dead)))))
     });
-    assert_eq!((fat.heap(), size_of_val(&fat)), (1, 8));
+    assert_eq!((fat.heap(), size_of_val(&fat)), (1, 12));
     let link: ScopeGlobal<'_, '_, LinkB> = b.scope(|s| {
         assert!(s.thin(fat).is_none(), "not of this heap");
         s.global(s.alloc(Link { to: fat }))
@@ -449,10 +449,46 @@ fn fat_pointers_say_which_heap() {
     a.collect();
     a.scope(|s| {
         assert!(s.thin(fat).is_none());
-        // Its entry is used again, for something of another type
+        // Its entry is used again, for something of another type and of the same
         s.alloc_handle(Hidden(1));
         s.alloc_handle(Hidden(2));
         assert!(s.thin(fat).is_none());
+    });
+}
+
+/// An entry used again belongs to the new object alone, even one of the same type, and also after the heap was in a file.
+#[test]
+fn fat_pointers_never_find_another_object() {
+    let dir = Dir::new("again");
+    let path = dir.file("names");
+    let one = |s: &Scope<'_, '_>, i| {
+        let name = s.alloc(Name(i));
+        s.fat::<NameB>(name)
+    };
+    let entry = |fat: Fat<NameB>| format!("{fat:?}").split(':').nth(1).unwrap().to_owned();
+    let mut old = Vec::new();
+    Heap::new_in(THREADS, Segment::create(&path, 30).unwrap(), |mut heap| {
+        for i in 0..5 {
+            let fat = heap.scope(|s| {
+                let fat = one(s, i);
+                assert_eq!(s.thin(fat).unwrap().0, i);
+                assert!(old.iter().all(|&dead| s.thin(dead).is_none() && dead != fat));
+                fat
+            });
+            assert!(old.iter().all(|&dead| entry(dead) == entry(fat)), "the entry is used again");
+            old.push(fat);
+            // Entries end in full collections
+            heap.collect();
+        }
+        let root = heap.scope(|s| s.global::<NameB>(s.alloc(Name(100))));
+        heap.save(&root).unwrap();
+    });
+    // SAFETY: as in `open`
+    let (heap, _root) = unsafe { Heap::open::<NameB>(THREADS, Segment::load(&path).unwrap(), TypeSet::default()) }.unwrap();
+    heap.scope_shared(|s| {
+        let fat = one(s, 6);
+        assert_eq!((entry(fat), s.thin(fat).unwrap().0), (entry(old[0]), 6));
+        assert!(old.iter().all(|&dead| s.thin(dead).is_none()));
     });
 }
 

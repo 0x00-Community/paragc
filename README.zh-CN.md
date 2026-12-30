@@ -51,7 +51,7 @@ paragc 的每一部分都要守住下面几条。违反其中任何一条的设�
 | 🪪 **Handle** | `Scope::alloc_handle` 返回 `Handle<'heap, 'scope, T>`，指向堆里 handle 表的表项而不是对象本身。对象搬动只改写表项，所以 handle、它的 `==` / `Hash` 和 `Handle::id` 永远不变（不用重新哈希，id 可以写进生成的代码）；读取多一次加载。handle 是强边，存的时候不走屏障（`HandleSlot`）；带 handle 的对象由完整回收释放。 |
 | 🪶 **弱引用** | `Weak<B>` 像 `ScopeGlobal<'heap, 'heap, B>` 一样不带生命周期、放在哪都行，但不保活对象：每次回收（完整、年轻、并发标记收尾）在标记之后、清扫之前清空目标没被标到的，搬走的跟着改地址；`Scope::upgrade` 取回 `Option<ScopeLocal>`，`Weak::is_cleared` 不进 scope 也能查。 |
 | 🔣 **字槽** | `WordSlot<'heap, 'scope>` 放使用者自己编码的 `u64`（NaN 装箱之类）：不小于 `WORD_POINTER_MIN`（`0xFFF8 << 48`）的字是指针，低 48 位是对象数据地址、高 16 位是使用者自己的标签，疏散时原样保留；别的字是普通数据。屏障、计数、搬迁与 `Slot` 相同；`word_pointer` 解出字里的指针。 |
-| 🔗 **thin 与 fat 指针** | 堆内用地址指向对象（`ScopeLocal`、`Slot`）。`Fat<B>` 从堆外指：堆的 `u32` 编号加对象在那个堆里的表项号，共 8 字节，可以放在别的堆、别的进程和文件里，对象搬家也不失效。它不保活对象。 |
+| 🔗 **thin 与 fat 指针** | 堆内用地址指向对象（`ScopeLocal`、`Slot`）。`Fat<B>` 从堆外指：堆的 `u32` 编号、对象在那个堆里的表项号、表项的第几次使用，共 12 字节，可以放在别的堆、别的进程和文件里，对象搬家也不失效。它不保活对象。 |
 | 🗄️ **文件里的堆**（Linux、macOS） | `Heap::dump` 把堆按内存原样写出，任何进程用 `Heap::open` 接着用，不做任何转换。`Segment::load` 写时复制地映射，许多进程可以同时用；`Segment::create` 和 `Segment::open` 让文件本身就是内存，进程轮流使用（[详见](mdbook/zh-CN/src/files.md)）。 |
 | 📦 **机会式疏散** | 暂停式回收在标记的同时把稀疏块里的活对象搬走（Immix defrag）：一遍里完成标记、复制、改写全部边。存活不到半块的都是候选，最稀疏的先搬、不设块数上限；块占的比「存活 + 一轮允许新分配的」多出 1.5 倍时 `collect_if_needed` 提前做完整回收。并发标记从不搬对象，所以 mutator 不需要读屏障。 |
 | 🐣 **年轻回收** | `Heap::collect_young` 只追上次回收后分配的对象，从根与写屏障记下的槽出发，只扫上次回收后分配过的块；老对象一个不碰。存活的年轻对象搬进紧凑的块（`YoungEvacuation`，缺省 `SkipRemembered`：老对象直接指着的原地晋升，其余的搬走，老对象一个字节都不改；`Full` 连记忆集里的槽也改写；`Off` 不搬）。`collect_if_needed` 平时做年轻回收、每几次穿插一次完整回收（LXR 式年轻对象回收的第一期）。 |

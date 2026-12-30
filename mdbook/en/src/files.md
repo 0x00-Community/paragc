@@ -42,7 +42,7 @@ the number of blocks. Otherwise every edge is rewritten once, which takes time b
 ## Thin and fat pointers
 
 - **Thin** (`ScopeLocal`, `Slot`): the address, inside one heap.
-- **Fat** (`Fat<B>`, 8 bytes): the heap's `u32` number and the object's entry in that heap's table of handles, for use anywhere else: in objects of
+- **Fat** (`Fat<B>`, 12 bytes): the heap's `u32` number and the object's entry in that heap's table of handles, for use anywhere else: in objects of
   other heaps, in other processes, in files.
 
 ```rust
@@ -50,6 +50,7 @@ let fat = a.scope(|s| s.fat::<NodeB>(node));   // in the heap of the object
 a.scope(|s| s.thin(fat))                       // Some(node), or None: another heap, or the object is dead
 ```
 
-A fat pointer stays right when the object moves or its heap is mapped elsewhere. It is two numbers and **keeps nothing alive**:
-the heap of the object has to have its own reason to keep it. Whoever makes the segments gives heaps that know of each other
-different numbers.
+A fat pointer stays right when the object moves or its heap is mapped elsewhere. The entry of a dead object is used again,
+but the pointer also says which use of it is meant, so it never finds another object. It is three numbers and **keeps nothing
+alive**: the heap of the object has to have its own reason to keep it. Whoever makes the segments gives heaps that know of
+each other different numbers.

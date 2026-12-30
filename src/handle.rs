@@ -460,9 +460,9 @@ impl<M: Memory> RootTable<M> {
         Self::over(SegVec::new_in(memory))
     }
 
-    /// The table over slots that may be in use already; the empty ones are used again.
+    /// The table over slots that may be in use already; the empty ones are used again, unless they had their last turn.
     pub fn over(slots: SegVec<Entry, M>) -> Self {
-        let ready = slots.iter().enumerate().filter(|(_, slot)| slot.load().is_null()).map(|(i, _)| i).collect();
+        let ready = slots.iter().enumerate().filter(|&(i, slot)| slot.load().is_null() && slots.turn(i) < u32::MAX).map(|(i, _)| i).collect();
         Self { slots, returned: Injector::new(), ready: UnsafeCell::new(ready), cursor: AtomicUsize::new(0) }
     }
 
@@ -544,7 +544,10 @@ impl<M: Memory> RootTable<M> {
                 slot.store(new.cast_mut());
             } else {
                 slot.store(null_mut());
-                self.returned.push(i);
+                // From here on no fat pointer to the dead object fits
+                if self.slots.renew(i) {
+                    self.returned.push(i);
+                }
             }
         }
         // SAFETY: see above
@@ -849,13 +852,15 @@ impl<'heap> Scope<'heap, '_> {
 /// A pointer to an object of another heap: which heap ([`Heap::id`](crate::Heap::id)), and which object there. A thin pointer ([`ScopeLocal`]) means nothing outside its heap; this one can be kept
 /// anywhere, in objects of other heaps, in other processes and in files, and stays right when the object moves or its heap is mapped somewhere else.
 ///
-/// It is only a pointer: two numbers, copied like them. It keeps nothing alive; what the object is kept for has to be known in its own heap (a [`ScopeGlobal`], or an object that holds it).
+/// It is only a pointer: numbers, copied like them. It keeps nothing alive; what the object is kept for has to be known in its own heap (a [`ScopeGlobal`], or an object that holds it).
 /// Make one with [`Scope::fat`], and get the object with [`Scope::thin`] in a scope of the heap it is in.
 #[repr(C)]
 pub struct Fat<B: Brand> {
     heap: u32,
     /// The object's entry in the heap's table of handles
     entry: u32,
+    /// Which use of the entry: another object that gets it later has another
+    turn: u32,
     _brand: PhantomData<fn() -> B>,
 }
 
@@ -876,7 +881,7 @@ impl<B: Brand> Copy for Fat<B> {}
 
 impl<B: Brand> PartialEq for Fat<B> {
     fn eq(&self, other: &Self) -> bool {
-        (self.heap, self.entry) == (other.heap, other.entry)
+        (self.heap, self.entry, self.turn) == (other.heap, other.entry, other.turn)
     }
 }
 
@@ -884,17 +889,17 @@ impl<B: Brand> Eq for Fat<B> {}
 
 impl<B: Brand> core::hash::Hash for Fat<B> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        (self.heap, self.entry).hash(state);
+        (self.heap, self.entry, self.turn).hash(state);
     }
 }
 
 impl<B: Brand> fmt::Debug for Fat<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Fat({}:{})", self.heap, self.entry)
+        write!(f, "Fat({}:{}:{})", self.heap, self.entry, self.turn)
     }
 }
 
-// SAFETY: two numbers, with no edge into the heap that holds them
+// SAFETY: numbers, with no edge into the heap that holds them
 unsafe impl<B: Brand> Trace for Fat<B> {
     const NO_EDGES: bool = true;
     const SELF_CONTAINED: bool = true;
@@ -908,17 +913,23 @@ impl<'heap> Scope<'heap, '_> {
     ///
     /// If more than `u32::MAX` handles and fat pointers are in use.
     pub fn fat<'s, B: Brand>(&'s self, gc: ScopeLocal<'heap, 's, B::Of<'heap, 's>>) -> Fat<B> {
-        let entry = self.heap().handles().claim(gc.header());
-        Fat { heap: self.heap().id(), entry: u32::try_from(entry).expect("too many handles"), _brand: PhantomData }
+        let table = self.heap().handles();
+        let entry = table.claim(gc.header());
+        Fat { heap: self.heap().id(), entry: u32::try_from(entry).expect("too many handles"), turn: table.slots().turn(entry), _brand: PhantomData }
     }
 
-    /// The object a fat pointer means, if it is in this heap and still alive. The entry of a dead object is used again: if the object there now has the type `B` names, that is what is found.
+    /// The object a fat pointer means, if it is in this heap and still alive; never another one.
     pub fn thin<'s, B: Brand>(&'s self, fat: Fat<B>) -> Option<ScopeLocal<'heap, 's, B::Of<'heap, 's>>> {
         let heap = self.heap();
         if fat.heap != heap.id() {
             return None;
         }
-        let header = heap.handles().slots().get(usize::try_from(fat.entry).ok()?)?.load().cast_const();
+        let (slots, entry) = (heap.handles().slots(), usize::try_from(fat.entry).ok()?);
+        // Turns end only in collections, so it is still the same one below
+        if slots.turn(entry) != fat.turn {
+            return None;
+        }
+        let header = slots.get(entry)?.load().cast_const();
         // SAFETY: entries hold live objects of this heap or nothing
         let info = unsafe { header.as_ref() }?.info(&heap.pages().types);
         if !info.is(TypeInfo::of::<B::Of<'heap, 's>>()) {

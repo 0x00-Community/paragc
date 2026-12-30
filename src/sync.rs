@@ -13,7 +13,7 @@ use core::marker::PhantomData;
 use core::mem::{MaybeUninit, needs_drop};
 use core::num::NonZeroUsize;
 use core::ptr::{NonNull, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::alloc::Layout;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
@@ -398,10 +398,11 @@ impl Memory for Global {
 /// Segment limit: with the capacities doubling, more than there can be cells
 const SEGMENTS: usize = usize::BITS as usize - 5;
 
-/// A cell: `ready` is set only after the value is written; readers only accept ready cells.
+/// A cell: `turn` leaves 0 only after the value is written; readers only accept cells past that.
 #[repr(C)]
 struct Cell<T> {
-    ready: AtomicBool,
+    /// 1 once written, and one more each time what it stands for ends ([`SegVec::renew`])
+    turn: AtomicU32,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
@@ -413,7 +414,7 @@ pub struct SegVec<T, M: Memory = Global> {
     len: AtomicUsize,
 }
 
-// SAFETY: a cell becomes visible to others only once written (ready's Release / Acquire); after that only &T is given out
+// SAFETY: a cell becomes visible to others only once written (turn's Release / Acquire); after that only &T is given out
 unsafe impl<T: Send + Sync, M: Memory + Sync> Sync for SegVec<T, M> {}
 // SAFETY: the elements move with the container
 unsafe impl<T: Send, M: Memory + Send> Send for SegVec<T, M> {}
@@ -474,7 +475,7 @@ impl<T, M: Memory> SegVec<T, M> {
         let fresh = memory.cast::<Cell<T>>().as_ptr();
         for i in 0..Self::capacity(k) {
             // SAFETY: just taken, with room for that many cells
-            unsafe { fresh.add(i).write(Cell { ready: AtomicBool::new(false), value: UnsafeCell::new(MaybeUninit::uninit()) }) };
+            unsafe { fresh.add(i).write(Cell { turn: AtomicU32::new(0), value: UnsafeCell::new(MaybeUninit::uninit()) }) };
         }
         match self.segments[k].compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => fresh,
@@ -499,9 +500,9 @@ impl<T, M: Memory> SegVec<T, M> {
         let (k, at) = Self::locate(i);
         // SAFETY: the segment has capacity(k) cells; index i is written only by this thread
         let cell = unsafe { &*self.segment(k).add(at) };
-        // SAFETY: as above; ready is not set yet, nobody reads it
+        // SAFETY: as above; turn is still 0, nobody reads it
         unsafe { (*cell.value.get()).write(value) };
-        cell.ready.store(true, Ordering::Release);
+        cell.turn.store(1, Ordering::Release);
         i
     }
 
@@ -516,8 +517,23 @@ impl<T, M: Memory> SegVec<T, M> {
     /// Element `i`; None if not fully written yet.
     pub fn get(&self, i: usize) -> Option<&T> {
         let cell = self.cell(i)?;
-        // SAFETY: after ready the value is initialized and never changes
-        cell.ready.load(Ordering::Acquire).then(|| unsafe { (*cell.value.get()).assume_init_ref() })
+        // SAFETY: once turn is not 0 the value is initialized and never changes
+        (cell.turn.load(Ordering::Acquire) != 0).then(|| unsafe { (*cell.value.get()).assume_init_ref() })
+    }
+
+    /// Which use of element `i` this is, from 1; 0 if there is none.
+    pub fn turn(&self, i: usize) -> u32 {
+        self.cell(i).map_or(0, |cell| cell.turn.load(Ordering::Acquire))
+    }
+
+    /// The use of element `i` ends, and [`SegVec::turn`] never says the same of it again. Whether there can be another: after the last turn there is none.
+    /// Only one thread at a time may do this to an element, which was written.
+    pub fn renew(&self, i: usize) -> bool {
+        self.cell(i).is_some_and(|cell| {
+            let next = cell.turn.load(Ordering::Relaxed).saturating_add(1);
+            cell.turn.store(next, Ordering::Release);
+            next < u32::MAX
+        })
     }
 
     /// Elements already written (skipping ones still being written).
@@ -534,8 +550,8 @@ impl<T, M: Memory> SegVec<T, M> {
             let seg = *self.segments[k].get_mut();
             // SAFETY: exclusive: every push has returned and the first n cells are written
             let cell = unsafe { &mut *seg.add(at) };
-            *cell.ready.get_mut() = false;
-            // SAFETY: it was written; once taken here ready is cleared, so it is not read or dropped again
+            *cell.turn.get_mut() = 0;
+            // SAFETY: it was written; once taken here turn is 0, so it is not read or dropped again
             out.push(unsafe { cell.value.get_mut().assume_init_read() });
         }
         out
@@ -582,3 +598,7 @@ pub fn drain<T>(queue: &Injector<T>) -> Vec<T> {
 #[cfg(test)]
 #[path = "../tests/unit/bell.rs"]
 mod bell;
+
+#[cfg(test)]
+#[path = "../tests/unit/turns.rs"]
+mod turns;

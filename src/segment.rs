@@ -35,7 +35,7 @@ const ADVICE: libc::c_int = libc::MADV_DONTNEED;
 const ADVICE: libc::c_int = libc::MADV_FREE_REUSABLE;
 
 /// Recognizes a heap's file, and that this machine reads numbers the way they are written there
-const MAGIC: u64 = u64::from_ne_bytes(*b"paragcH1");
+const MAGIC: u64 = u64::from_ne_bytes(*b"paragcH2");
 /// What everything in the file is laid out by
 const LAYOUT: u64 = (BLOCK as u64) << 32 | (LINE as u64) << 16 | (GRANULE as u64) << 12 | (HEADER as u64) << 4 | size_of::<usize>() as u64;
 
