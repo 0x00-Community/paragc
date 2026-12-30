@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use paragc::{GroupMember, Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, WordSlot, YoungEvacuation, brand};
+use paragc::{Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, WordSlot, YoungEvacuation, brand};
 
 const MODES: [YoungEvacuation; 3] = [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full];
 const THREADS: [NonZeroUsize; 2] = [NonZeroUsize::MIN, NonZeroUsize::new(4).unwrap()];
@@ -56,12 +56,11 @@ enum Step {
     Clear,
     Young,
     Full,
-    Group,
     /// Marks concurrently; the round goes on until the next collection
     Mark,
 }
 
-const ALL: [Step; 7] = [Step::WriteOld, Step::WriteNew, Step::Clear, Step::Young, Step::Full, Step::Group, Step::Mark];
+const ALL: [Step; 6] = [Step::WriteOld, Step::WriteNew, Step::Clear, Step::Young, Step::Full, Step::Mark];
 
 /// One heap whose holder takes the steps.
 struct Keeper<'h, 'heap> {
@@ -118,7 +117,6 @@ impl<'h, 'heap> Keeper<'h, 'heap> {
             }
             Step::Young => self.heap.collect_young(),
             Step::Full => self.heap.collect(),
-            Step::Group => Heap::collect_group(&mut [&mut *self.heap as &mut dyn GroupMember]),
             Step::Mark => {
                 self.heap.mark_concurrently();
             }

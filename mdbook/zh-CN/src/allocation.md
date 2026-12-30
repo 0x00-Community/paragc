@@ -21,10 +21,7 @@
 
 ## 大对象
 
-超过 `LARGE`（16 KiB）的对象单独分配：
-
-- 64 KiB 以内，从一串连续的块里分配；
-- 64 KiB 起，单独 `mmap`。
+超过 `LARGE`（16 KiB）的对象单独分配，占连续的整数个块。
 
 大对象从不搬动，清扫时整个释放。它的大小向上取整到整行（256 字节），对象头记行数，所以单个对象可以到略小于 4 GiB（`MAX_OBJECT`）。
 
@@ -41,7 +38,7 @@
 - 回收器从不看尾巴里面，但对象搬动或晋升时会把尾巴一起拷走，因为对象头里的大小把它算进去了；
 - 尾巴的长度由类型自己记。
 
-j8 的每个 JS 字符串都这样存字节。`alloc_shared_tail` 是可共享对象的同一种分配（见[晋升](promotion.md)）。
+j8 的每个 JS 字符串都这样存字节。
 
 尾巴的长度来自程序，可能比一个对象允许的大小（`MAX_OBJECT`，含头和值）还大。`Scope::try_alloc_tail`（以及
 `try_alloc_handle_tail`、`try_alloc_shared_tail`、`try_alloc_shared_handle_tail`）对这种请求返回

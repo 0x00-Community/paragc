@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use paragc::{Far, Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, Weak, YoungEvacuation, brand};
+use paragc::{Heap, ScopeGlobal, ScopeLocal, Slot, Trace, Tracer, Weak, YoungEvacuation, brand};
 
 /// Collector threads per heap; 2 under Miri
 const THREADS: NonZeroUsize = NonZeroUsize::new(if cfg!(miri) { 2 } else { 4 }).unwrap();
@@ -223,32 +223,6 @@ fn weak_inside_heap_objects() {
     heap.collect();
     assert!(outside.iter().all(Weak::is_cleared));
     assert_eq!(drops.load(Ordering::Relaxed), count(N));
-}
-
-/// An object reachable only through another heap's Far: collecting its heap alone keeps the Far's entry as a root and the weak reference stays; it clears only in a group collection after the holder died too
-#[test]
-fn group_collection_clears_weak() {
-    #[derive(Trace)]
-    struct Pin<'heap, 'a> {
-        far: Far<'heap, 'a, ItemB>,
-    }
-    brand!(PinB = for<'heap, 'a> Pin<'heap, 'a>);
-    let drops = Arc::new(AtomicUsize::new(0));
-    let mut a = unsafe { Heap::new_unchecked(THREADS) };
-    let mut b = unsafe { Heap::new_unchecked(THREADS) };
-    let (weak, pin): (Weak<'_, ItemB>, ScopeGlobal<'_, '_, PinB>) = a.scope_shared(|ma| {
-        let x = ma.alloc(Item { value: 5, tag: Counted(drops.clone()) });
-        let pin = b.scope_shared(|mb| mb.global(mb.alloc(Pin { far: Far::new(mb, ma, x) })));
-        (ma.weak(x), pin)
-    });
-    a.collect();
-    assert_eq!(values(&a, std::slice::from_ref(&weak)), [Some(5)]);
-    drop(pin);
-    a.collect();
-    assert!(!weak.is_cleared(), "b has not been collected, the entry is still there");
-    Heap::collect_group(&mut [&mut a, &mut b]);
-    assert!(weak.is_cleared());
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
 /// Four threads keep making objects and weak references, taking objects out of weak references into their own slots and dropping old ones, while another thread marks concurrently; after each round:

@@ -17,22 +17,22 @@ The source is flat; similar things live together:
 
 | File | Contents |
 | --- | --- |
-| `layout.rs` | blocks, lines, headers, the cross-heap window layout and superblock |
-| `heap.rs` | `Heap`, `Scope`, `Tlab`, collections, `CrossHeap`, `CrossHeapScope`, promotion |
-| `mark.rs` | `Tracer`, the work-stealing crew, the copier, the cross-heap marker |
+| `layout.rs` | blocks, lines, headers |
+| `pages.rs` | takes blocks and runs of blocks from the segment |
+| `segment.rs` | the segment: addresses and memory of one heap, which can be a file |
+| `image.rs` | writes a heap to a file and opens one |
+| `types.rs` | the type table: numbers, keys, trace and drop functions |
+| `mark.rs` | `Trace`, `Tracer`, the work-stealing crew, the copier |
 | `sweep.rs` | sweeping and large objects |
-| `handle.rs` | `ScopeLocal`, `Slot`, `WordSlot`, `ScopeGlobal`, `Weak`, `Far`, cross-heap handles, `Signature`, `Shared` |
-| `shm.rs` | the cross-heap address region, windows, heap numbers, process liveness (Linux) |
+| `handle.rs` | `ScopeLocal`, `Slot`, `WordSlot`, `ScopeGlobal`, `Weak`, `Handle`, `Fat` |
 | `snapshot.rs` | what is alive and why: `Heap::snapshot` |
 | `storageunit.rs` | storage units: what a heap takes, `ExternalCharge`, the table of hooks watching it |
 | `sync.rs` | lock-free building blocks and futex waits |
 
-Cross-heap items are gated on `cfg(crossheap)`, set by `build.rs` only on Linux with the `crossheap` feature.
-
 ## Style
 
 - Code, comments, messages and docs in English; READMEs in English (default) and Chinese.
-- `cargo clippy --all-targets` is clean with `pedantic`, with and without `--features crossheap`.
+- `cargo clippy --all-targets` is clean with `pedantic`.
 - Named constants, never bare numbers, for sizes, thresholds and bit fields.
 - Every `unsafe` block states its safety argument in a `// SAFETY:` comment.
 

@@ -12,7 +12,7 @@ target alive**. The lifetimes are explained in [Scopes and lifetimes](scopes.md)
 | `HandleSlot<'heap, 'scope, T>` | field of a heap object | yes, as an edge | inside heap objects |
 | `ScopeGlobal<'heap, 'life, B>` | until dropped, within its scope; `'life = 'heap` for the heap's own | yes | anywhere, any thread |
 | `Weak<'heap, B>` | until dropped | no | anywhere, any thread |
-| `Far<'heap, 'scope, B>` | as `Slot`, of the holder heap | yes, registered in the target heap | inside objects of the holder heap |
+| `Fat<B>` | 12 bytes: the number of the heap, of an entry and of its use | no | other heaps, other processes, files ([more](files.md)) |
 
 ## Handles: identity that survives moves
 

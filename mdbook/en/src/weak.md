@@ -15,7 +15,7 @@ assert!(heap.scope(|m| m.upgrade(&weak).is_none()));
 How it works:
 
 - Each `Weak` owns a slot in the heap's weak table, which is not a root set.
-- In every pause (full, young, the end of concurrent marking, group collections), after marking and evacuation and
+- In every pause (full, young, the end of concurrent marking), after marking and evacuation and
   before sweeping, the table is walked:
   - a moved target gets its new address;
   - an unmarked target is cleared, by CAS, so that a handle dropped at the same moment is not revived.

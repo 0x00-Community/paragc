@@ -46,4 +46,3 @@ Counts are trusted again as soon as the finish returns.
 
 - Concurrent marking never moves objects, so mutators need no read barrier for moved objects.
 - Never call `mark_concurrently` from inside a `scope` on the same heap: it would wait for itself to leave.
-- While a cross-heap is attached, concurrent marking is not supported.

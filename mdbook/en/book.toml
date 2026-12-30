@@ -1,6 +1,6 @@
 [book]
 title = "paragc: a parallel garbage collector for Rust"
-description = "A complete guide to paragc: the Immix-style private heap, concurrent and young collections, reference counting, references between heaps, and cross-heap sharing between processes"
+description = "A complete guide to paragc: the Immix-style private heap, concurrent and young collections, reference counting, heaps in files, and pointers between heaps"
 authors = ["0x00 Community"]
 language = "en"
 src = "src"

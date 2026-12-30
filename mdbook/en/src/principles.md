@@ -9,5 +9,4 @@ These hold for every part of paragc. A design that breaks one of them is rejecte
 
 Where the code does not meet principle 1 yet:
 
-- a cross-heap's **type table and pointer maps** only grow: a type stays registered after its last object dies (capacity 1024 types, 64 K pointer-map offsets);
-- a process killed between taking a block or an entry and recording it leaves that block or entry **unusable for good**.
+- the type table only grows: a type that a heap has seen keeps its number until the heap ends. There are at most as many as types in the program.

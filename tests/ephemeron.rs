@@ -450,63 +450,6 @@ fn sticks_survive_parity_flips() {
     assert_eq!(world.dead_count(), 2);
 }
 
-/// Clear notification: reported once per weak reference cleared by a collection; a dropped one is never reported, even when its slot is reused
-#[test]
-fn take_cleared_reports_once() {
-    let mut world = World::new(4);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
-    let (a, b, ga) = heap.scope_shared(|m| {
-        let x = world.node(m, 0);
-        let y = world.node(m, 0);
-        let gx = m.global::<NodeB>(x);
-        (m.weak_notify::<NodeB>(x), m.weak_notify::<NodeB>(y), gx)
-    });
-    let plain = heap.scope_shared(|m| {
-        let z = world.node(m, 0);
-        m.weak::<NodeB>(z)
-    });
-    heap.collect();
-    let got: Vec<_> = heap.scope_shared(|m| {
-        let mut got = Vec::new();
-        m.take_cleared(|id| got.push(id));
-        got
-    });
-    assert_eq!(got, [b.id()], "only the cleared notifying one");
-    assert!(plain.is_cleared());
-    assert_eq!(
-        heap.scope_shared(|m| {
-            let mut n = 0;
-            m.take_cleared(|_| n += 1);
-            n
-        }),
-        0,
-        "reported once"
-    );
-    // Cleared but dropped before taking: not reported; its slot reused by a new reference is not reported either
-    drop(ga);
-    heap.collect();
-    let old = a.id();
-    drop(a);
-    heap.collect();
-    let c = heap.scope_shared(|m| {
-        let x = world.node(m, 0);
-        let c = m.weak_notify::<NodeB>(x);
-        let mut got = Vec::new();
-        m.take_cleared(|id| got.push(id));
-        assert!(got.is_empty(), "dropped references are not reported: {got:?}");
-        c
-    });
-    assert_ne!(c.id(), old);
-    heap.collect();
-    let got: Vec<_> = heap.scope_shared(|m| {
-        let mut got = Vec::new();
-        m.take_cleared(|id| got.push(id));
-        got
-    });
-    assert_eq!(got, [c.id()]);
-    drop((b, c, plain));
-}
-
 #[test]
 fn stats_from_a_scope() {
     let mut heap = unsafe { Heap::new_unchecked(THREADS) };
@@ -518,9 +461,6 @@ fn stats_from_a_scope() {
         assert_eq!(m.stats().young_collections, 1);
         assert_eq!(m.last_collection(), Some(CollectionKind::Full));
     });
-    let mut other = unsafe { Heap::new_unchecked(THREADS) };
-    Heap::collect_group(&mut [&mut heap, &mut other]);
-    assert_eq!(heap.last_collection(), Some(CollectionKind::Group));
 }
 
 /// Random graphs (strong edges, several tables, random roots) against a naive fixpoint: after a full collection exactly the nodes the oracle reaches are alive, and every

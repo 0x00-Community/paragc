@@ -13,13 +13,12 @@ for (i, object) in snapshot.objects().iter().enumerate().filter(|(_, o)| o.bytes
 | | |
 | --- | --- |
 | `objects()` | every live object once: its Rust type's name, its bytes with the header, and where it was |
-| `roots()` | the objects held from outside: by a `ScopeGlobal`, or by a `Far` in another heap |
+| `roots()` | the objects held from outside: by a `ScopeGlobal` |
 | `holds(i)` | the objects that object `i` holds, once for each reference |
 | `path_to(i)` | a shortest chain from a root to object `i` |
 
 - The sizes add up to `Heap::effective()` without the bytes charged outside the heap.
 - Weak references and the keys of `Ephemerons` hold nothing, so they do not show; an entry's value does.
-- Objects in other heaps and in a cross-heap are left out.
 - Taking it needs the heap alone (`&mut`), as every full collection does. One thread walks the heap. The
   list takes 72 bytes for each object and 8 for each reference.
 - An address tells objects apart within one snapshot only, as objects move. To compare two, count by type.

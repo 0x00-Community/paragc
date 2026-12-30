@@ -18,8 +18,7 @@ paragc is **a tracing garbage collector for Rust programs that share one heap ac
 | Young collections | `collect_young` traces only objects allocated since the last collection and compacts the survivors. |
 | Reference counting | Old objects carry a small count, settled at young collections and released in the background (the LXR design). Full tracing only runs every few rounds, for cycles. |
 | Weak references | `Weak<B>` does not keep its target alive; every kind of collection clears or moves it. |
-| References between heaps | `Far` points straight from one private heap into another; `collect_group` reclaims cycles across them. |
-| Cross-heap (Linux) | A `CrossHeap` lives in a shared-memory file. Several processes map it and use it at once, a killed process never blocks the others, and objects can be signed and found from another process. |
+| Heaps in files | A heap can be written to a file and gone on with in another process; `Fat` points to an object from outside its heap. |
 
 ## Where it is used
 
@@ -27,8 +26,6 @@ paragc is the heap of the [j8](https://github.com/0x00-Community/j8) JavaScript 
 
 - every JS object, string and closure is a paragc object;
 - one isolate owns one `Heap`;
-- with the `crossheap` feature, the isolate attaches a cross-heap as its old generation. JS values that survive a turn
-  are promoted there, so another process can read them by signature.
 
 ## What it is not
 

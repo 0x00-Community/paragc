@@ -22,10 +22,7 @@ a fresh block. The current run stays in place for small objects, so a medium obj
 
 ## Large objects
 
-An object above `LARGE` (16 KiB) is allocated on its own:
-
-- up to 64 KiB, from runs of blocks;
-- from 64 KiB, with its own `mmap`.
+An object above `LARGE` (16 KiB) is allocated on its own, in a run of whole blocks.
 
 Large objects are never moved. Sweeping frees them whole. Their size is rounded up to whole lines (256 bytes), which
 the header counts, so one object can be just under 4 GiB (`MAX_OBJECT`).
@@ -46,8 +43,7 @@ end of marking.
   because the header size covers it;
 - the type keeps the tail's length itself.
 
-j8 stores the bytes of every JS string this way. `alloc_shared_tail` is the same for shareable objects (see
-[Promotion](promotion.md)).
+j8 stores the bytes of every JS string this way.
 
 The tail's length comes from the program, so it can be larger than one object may be (`MAX_OBJECT`, header and value
 included). `Scope::try_alloc_tail` (and `try_alloc_handle_tail`, `try_alloc_shared_tail`, `try_alloc_shared_handle_tail`)

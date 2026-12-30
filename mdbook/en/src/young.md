@@ -28,7 +28,7 @@ Surviving young objects move into compact blocks. `Heap::set_young_evacuation` c
 
 | Mode | Behaviour |
 | --- | --- |
-| `SkipRemembered` (default) | Objects that an old object (a remembered slot) or another heap's `Far` points at directly are promoted in place. The rest move; only young objects and roots point at them, and those are all relocated. Old objects are never written. |
+| `SkipRemembered` (default) | Objects that an old object (a remembered slot) points at directly are promoted in place. The rest move; only young objects and roots point at them, and those are all relocated. Old objects are never written. |
 | `Full` | Remembered slots are rewritten too, so every young survivor can move. Use it only when old objects keep the address nowhere but in a `Slot`. |
 | `Off` | Nothing moves; survivors are promoted in place. |
 
@@ -43,6 +43,3 @@ points at young objects: when it changes, move it into a fresh object.
 
 - every 16 young collections while reference counts are trusted (`YOUNG_PER_FULL_RC`);
 - every 4 otherwise (`YOUNG_PER_FULL`).
-
-With a cross-heap attached, young evacuation is forced to `Full`, because promotion moves every shareable survivor (see
-[Promotion](promotion.md)).

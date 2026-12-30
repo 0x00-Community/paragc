@@ -1,4 +1,4 @@
-//! Concurrency primitives: the collector thread [`Pool`], the append-only segmented vector [`SegVec`] and push-only list [`PushList`], the lock-free [`Stack`] inside public heap files, and futex waits across processes.
+//! Concurrency primitives: the collector thread [`Pool`], the append-only segmented vector [`SegVec`].
 //!
 //! A resident thread pool for collection: the heap's first collection starts `threads − 1` worker threads that live until the heap is dropped; the calling thread itself is worker 0.
 //!
@@ -6,18 +6,15 @@
 //! - Idle workers spin with backoff (crossbeam `Backoff`) and then `thread::park` (a futex, not a lock), so no CPU is wasted
 //! - When every participant is done, the last one wakes the caller; a panic in a worker is re-raised in the caller
 //!
-//! Two lock-free structures used inside the heap: the append-only segmented vector [`SegVec`] and the push-only / take-all list [`PushList`].
+//! [`PerWorker`]: a place for each worker of a round.
 use core::any::Any;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
+use core::mem::{MaybeUninit, needs_drop};
 use core::num::NonZeroUsize;
-use core::ptr::null_mut;
-#[cfg(crossheap)]
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
-#[cfg(crossheap)]
-use core::time::Duration;
+use core::ptr::{NonNull, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::alloc::Layout;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
@@ -182,9 +179,12 @@ impl Team<'_> {
         if n == 1 {
             return vec![f(0)];
         }
-        let slots: Vec<UnsafeCell<Option<R>>> = (0..n).map(|_| UnsafeCell::new(None)).collect();
-        let slots = Slots(&slots);
-        let job = |me: usize| slots.put(me, f(me));
+        let results = PerWorker::empty(n);
+        let job = |me: usize| {
+            let result = f(me);
+            // SAFETY: on the thread of worker `me`
+            unsafe { results.put(me, result) };
+        };
         let job: &(dyn Fn(usize) + Sync) = &job;
         let shared = &*self.pool.shared;
         // SAFETY: the previous round is fully done (one team at a time, one round at a time), so no worker reads job / caller now;
@@ -215,7 +215,8 @@ impl Team<'_> {
             resume_unwind(e);
         }
         assert!(!shared.panicked.load(Ordering::Acquire), "a collector thread panicked");
-        slots.take()
+        // SAFETY: every worker is done
+        (0..n).map(|me| unsafe { results.take(me) }.expect("every worker id wrote a result")).collect()
     }
 }
 
@@ -227,22 +228,43 @@ impl Drop for Team<'_> {
     }
 }
 
-/// Result slots: one per worker id; each thread writes only its own.
-struct Slots<'a, R>(&'a [UnsafeCell<Option<R>>]);
+/// A place for each worker id, which only that worker's thread touches during a round, and the calling thread between rounds.
+pub struct PerWorker<T>(Vec<CachePadded<UnsafeCell<Option<T>>>>);
 
-// SAFETY: each slot is written by one thread only, and read after all writes are done
-unsafe impl<R: Send> Sync for Slots<'_, R> {}
+// SAFETY: a place is used by one thread at a time (see `take` and `put`), and rounds begin and end with synchronization
+unsafe impl<T: Send> Sync for PerWorker<T> {}
 
-impl<R> Slots<'_, R> {
-    fn put(&self, me: usize, r: R) {
-        // SAFETY: each worker id has one thread writing its own slot, read after everyone is done
-        unsafe { *self.0[me].get() = Some(r) };
+impl<T> Default for PerWorker<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> FromIterator<T> for PerWorker<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self(iter.into_iter().map(|v| CachePadded::new(UnsafeCell::new(Some(v)))).collect())
+    }
+}
+
+impl<T> PerWorker<T> {
+    fn empty(workers: usize) -> Self {
+        Self((0..workers).map(|_| CachePadded::new(UnsafeCell::new(None))).collect())
     }
 
-    /// Take the results once everyone is done.
-    fn take(&self) -> Vec<R> {
-        // SAFETY: every worker is done, no concurrent writes
-        self.0.iter().map(|s| unsafe { (*s.get()).take() }.expect("every worker id wrote a result")).collect()
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// What is in the place of worker `me`; None when it was taken, or there is no such place. SAFETY (caller): this is the thread of worker `me`, or no round is on.
+    pub unsafe fn take(&self, me: usize) -> Option<T> {
+        // SAFETY: see above
+        self.0.get(me).and_then(|place| unsafe { (*place.get()).take() })
+    }
+
+    /// SAFETY (caller): as for [`PerWorker::take`].
+    pub unsafe fn put(&self, me: usize, value: T) {
+        // SAFETY: see above
+        unsafe { *self.0[me].get() = Some(value) };
     }
 }
 
@@ -340,45 +362,106 @@ impl Drop for Panics {
     }
 }
 
-/// Capacity of the first segment (a power of two); each later segment doubles
-const FIRST: usize = 32;
-/// Segment limit: the capacities together cover all of usize
-const SEGMENTS: usize = usize::BITS as usize - FIRST.trailing_zeros() as usize;
+/// Where the segments of a [`SegVec`] come from.
+pub trait Memory {
+    /// Capacity of the first segment (a power of two); each later segment doubles
+    const FIRST: usize;
+    /// Everything taken goes at once with the memory itself, so nothing need be given back before
+    const WHOLESALE: bool;
 
-/// A cell: `ready` is set only after the value is written; readers only accept ready cells.
+    /// Memory with any contents, aligned for a word.
+    fn take(&self, layout: Layout) -> NonNull<u8>;
+
+    /// SAFETY (caller): `p` comes from `take` of this memory with the same layout, and is never used again.
+    unsafe fn give(&self, p: NonNull<u8>, layout: Layout);
+}
+
+/// The program's allocator.
+#[derive(Default)]
+pub struct Global;
+
+impl Memory for Global {
+    const FIRST: usize = 32;
+    const WHOLESALE: bool = false;
+
+    fn take(&self, layout: Layout) -> NonNull<u8> {
+        // SAFETY: segments are not empty
+        NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+
+    unsafe fn give(&self, p: NonNull<u8>, layout: Layout) {
+        // SAFETY: see the trait
+        unsafe { std::alloc::dealloc(p.as_ptr(), layout) };
+    }
+}
+
+/// Segment limit: with the capacities doubling, more than there can be cells
+const SEGMENTS: usize = usize::BITS as usize - 5;
+
+/// A cell: `turn` leaves 0 only after the value is written; readers only accept cells past that.
+#[repr(C)]
 struct Cell<T> {
-    ready: AtomicBool,
+    /// 1 once written, and one more each time what it stands for ends ([`SegVec::renew`])
+    turn: AtomicU32,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
 /// An append-only segmented vector: segments never move once allocated, so element addresses are stable and `push` can run alongside reads without locks.
-pub struct SegVec<T> {
+pub struct SegVec<T, M: Memory = Global> {
+    memory: M,
     segments: [AtomicPtr<Cell<T>>; SEGMENTS],
     /// Cells handed out (including ones not yet written)
     len: AtomicUsize,
 }
 
-// SAFETY: a cell becomes visible to others only once written (ready's Release / Acquire); after that only &T is given out
-unsafe impl<T: Send + Sync> Sync for SegVec<T> {}
+// SAFETY: a cell becomes visible to others only once written (turn's Release / Acquire); after that only &T is given out
+unsafe impl<T: Send + Sync, M: Memory + Sync> Sync for SegVec<T, M> {}
 // SAFETY: the elements move with the container
-unsafe impl<T: Send> Send for SegVec<T> {}
+unsafe impl<T: Send, M: Memory + Send> Send for SegVec<T, M> {}
 
-impl<T> Default for SegVec<T> {
+impl<T, M: Memory + Default> Default for SegVec<T, M> {
     fn default() -> Self {
-        Self { segments: core::array::from_fn(|_| AtomicPtr::new(null_mut())), len: AtomicUsize::new(0) }
+        Self::new_in(M::default())
     }
 }
 
-impl<T> SegVec<T> {
+impl<T, M: Memory> SegVec<T, M> {
+    pub fn new_in(memory: M) -> Self {
+        Self { memory, segments: core::array::from_fn(|_| AtomicPtr::new(null_mut())), len: AtomicUsize::new(0) }
+    }
+
+    /// Put together again from what [`SegVec::segments`] and [`SegVec::len`] gave.
+    /// SAFETY (caller): these are its segments, in `memory`, holding `len` elements that were written.
+    #[cfg(all(mapped, not(miri)))]
+    pub unsafe fn restore(memory: M, segments: impl IntoIterator<Item = NonNull<u8>>, len: usize) -> Self {
+        let mut vec = Self::new_in(memory);
+        for (place, segment) in vec.segments.iter_mut().zip(segments) {
+            *place.get_mut() = segment.as_ptr().cast();
+        }
+        *vec.len.get_mut() = len;
+        vec
+    }
+
+    /// Where its segments are, and the bytes of each.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn segments(&self) -> impl Iterator<Item = (NonNull<u8>, usize)> {
+        self.segments.iter().enumerate().map_while(|(k, segment)| Some((NonNull::new(segment.load(Ordering::Acquire))?.cast(), Self::layout(k).size())))
+    }
+
     /// Capacity of segment `k`.
     fn capacity(k: usize) -> usize {
-        FIRST << k
+        M::FIRST << k
+    }
+
+    /// The memory of segment `k`.
+    pub fn layout(k: usize) -> Layout {
+        Layout::array::<Cell<T>>(Self::capacity(k)).expect("far less than the address space")
     }
 
     /// Index → (segment, index within the segment).
     fn locate(i: usize) -> (usize, usize) {
-        let j = i + FIRST;
-        let k = (usize::BITS - 1 - j.leading_zeros()) as usize - FIRST.trailing_zeros() as usize;
+        let j = i + M::FIRST;
+        let k = (usize::BITS - 1 - j.leading_zeros()) as usize - M::FIRST.trailing_zeros() as usize;
         (k, j - Self::capacity(k))
     }
 
@@ -388,13 +471,17 @@ impl<T> SegVec<T> {
         if !seg.is_null() {
             return seg;
         }
-        let fresh: Box<[Cell<T>]> = (0..Self::capacity(k)).map(|_| Cell { ready: AtomicBool::new(false), value: UnsafeCell::new(MaybeUninit::uninit()) }).collect();
-        let fresh = Box::into_raw(fresh).cast::<Cell<T>>();
+        let memory = self.memory.take(Self::layout(k));
+        let fresh = memory.cast::<Cell<T>>().as_ptr();
+        for i in 0..Self::capacity(k) {
+            // SAFETY: just taken, with room for that many cells
+            unsafe { fresh.add(i).write(Cell { turn: AtomicU32::new(0), value: UnsafeCell::new(MaybeUninit::uninit()) }) };
+        }
         match self.segments[k].compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => fresh,
             Err(won) => {
-                // SAFETY: just allocated and never handed out
-                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(fresh, Self::capacity(k))) });
+                // SAFETY: just taken and never handed out
+                unsafe { self.memory.give(memory, Self::layout(k)) };
                 won
             }
         }
@@ -413,9 +500,9 @@ impl<T> SegVec<T> {
         let (k, at) = Self::locate(i);
         // SAFETY: the segment has capacity(k) cells; index i is written only by this thread
         let cell = unsafe { &*self.segment(k).add(at) };
-        // SAFETY: as above; ready is not set yet, nobody reads it
+        // SAFETY: as above; turn is still 0, nobody reads it
         unsafe { (*cell.value.get()).write(value) };
-        cell.ready.store(true, Ordering::Release);
+        cell.turn.store(1, Ordering::Release);
         i
     }
 
@@ -430,8 +517,23 @@ impl<T> SegVec<T> {
     /// Element `i`; None if not fully written yet.
     pub fn get(&self, i: usize) -> Option<&T> {
         let cell = self.cell(i)?;
-        // SAFETY: after ready the value is initialized and never changes
-        cell.ready.load(Ordering::Acquire).then(|| unsafe { (*cell.value.get()).assume_init_ref() })
+        // SAFETY: once turn is not 0 the value is initialized and never changes
+        (cell.turn.load(Ordering::Acquire) != 0).then(|| unsafe { (*cell.value.get()).assume_init_ref() })
+    }
+
+    /// Which use of element `i` this is, from 1; 0 if there is none.
+    pub fn turn(&self, i: usize) -> u32 {
+        self.cell(i).map_or(0, |cell| cell.turn.load(Ordering::Acquire))
+    }
+
+    /// The use of element `i` ends, and [`SegVec::turn`] never says the same of it again. Whether there can be another: after the last turn there is none.
+    /// Only one thread at a time may do this to an element, which was written.
+    pub fn renew(&self, i: usize) -> bool {
+        self.cell(i).is_some_and(|cell| {
+            let next = cell.turn.load(Ordering::Relaxed).saturating_add(1);
+            cell.turn.store(next, Ordering::Release);
+            next < u32::MAX
+        })
     }
 
     /// Elements already written (skipping ones still being written).
@@ -448,15 +550,15 @@ impl<T> SegVec<T> {
             let seg = *self.segments[k].get_mut();
             // SAFETY: exclusive: every push has returned and the first n cells are written
             let cell = unsafe { &mut *seg.add(at) };
-            *cell.ready.get_mut() = false;
-            // SAFETY: it was written; once taken here ready is cleared, so it is not read or dropped again
+            *cell.turn.get_mut() = 0;
+            // SAFETY: it was written; once taken here turn is 0, so it is not read or dropped again
             out.push(unsafe { cell.value.get_mut().assume_init_read() });
         }
         out
     }
 }
 
-impl<T> Extend<T> for SegVec<T> {
+impl<T, M: Memory> Extend<T> for SegVec<T, M> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for v in iter {
             self.push(v);
@@ -464,206 +566,39 @@ impl<T> Extend<T> for SegVec<T> {
     }
 }
 
-impl<T> Drop for SegVec<T> {
+impl<T, M: Memory> Drop for SegVec<T, M> {
     fn drop(&mut self) {
-        drop(self.take());
-        for (k, seg) in self.segments.iter_mut().enumerate() {
-            let p = *seg.get_mut();
-            if !p.is_null() {
-                // SAFETY: the segment is the Box<[Cell<T>]> from segment(), and its elements were all taken
-                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, Self::capacity(k))) });
+        if needs_drop::<T>() {
+            drop(self.take());
+        }
+        if M::WHOLESALE {
+            return;
+        }
+        for (k, segment) in self.segments.iter_mut().enumerate() {
+            if let Some(p) = NonNull::new(*segment.get_mut()) {
+                // SAFETY: from `segment()`, and its elements were all taken
+                unsafe { self.memory.give(p.cast(), Self::layout(k)) };
             }
         }
     }
 }
 
-struct Node<T> {
-    value: T,
-    next: *mut Node<T>,
-}
-
-/// A lock-free push-only, take-all list (the Treiber stack head is only ever swapped to empty, so there is no ABA).
-pub struct PushList<T> {
-    head: AtomicPtr<Node<T>>,
-}
-
-// SAFETY: nodes pass as a whole from pushers to the taker
-unsafe impl<T: Send> Sync for PushList<T> {}
-// SAFETY: as above
-unsafe impl<T: Send> Send for PushList<T> {}
-
-impl<T> Default for PushList<T> {
-    fn default() -> Self {
-        Self { head: AtomicPtr::new(null_mut()) }
-    }
-}
-
-impl<T> PushList<T> {
-    pub fn push(&self, value: T) {
-        let node = Box::into_raw(Box::new(Node { value, next: null_mut() }));
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            // SAFETY: the node is not published yet, only this thread touches it
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
+/// Empty a queue.
+pub fn drain<T>(queue: &Injector<T>) -> Vec<T> {
+    let mut out = Vec::new();
+    loop {
+        match queue.steal() {
+            Steal::Success(v) => out.push(v),
+            Steal::Retry => {}
+            Steal::Empty => return out,
         }
-    }
-
-    /// Take everything (latest push first).
-    pub fn take(&self) -> Vec<T> {
-        let mut p = self.head.swap(null_mut(), Ordering::AcqRel);
-        let mut out = Vec::new();
-        while !p.is_null() {
-            // SAFETY: the whole chain was just swapped out and belongs to this thread; nodes come from push's Box
-            let node = unsafe { Box::from_raw(p) };
-            p = node.next;
-            out.push(node.value);
-        }
-        out
-    }
-}
-
-impl<T> Drop for PushList<T> {
-    fn drop(&mut self) {
-        drop(self.take());
-    }
-}
-
-/// Low 32 bits of a stack head: top index + 1 (0 = empty); the high 32 bits count changes (against ABA)
-#[cfg(crossheap)]
-const STACK_TOP: u64 = u32::MAX as u64;
-/// Shift of the change count in a stack head
-#[cfg(crossheap)]
-const STACK_TAG_SHIFT: u32 = u32::BITS;
-
-/// A lock-free stack inside the window (free blocks, returned entries): the head lives in the superblock and each element's "next" lives in its own table entry.
-#[cfg(crossheap)]
-pub struct Stack<'a> {
-    head: &'a AtomicU64,
-}
-
-#[cfg(crossheap)]
-impl<'a> Stack<'a> {
-    /// A stack whose head is `head`.
-    pub fn on(head: &'a AtomicU64) -> Self {
-        Self { head }
-    }
-
-    pub fn push(&self, i: u32, next: &AtomicU32) {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            next.store((head & STACK_TOP) as u32, Ordering::Relaxed);
-            let new = ((head >> STACK_TAG_SHIFT).wrapping_add(1) << STACK_TAG_SHIFT) | u64::from(i + 1);
-            match self.head.compare_exchange_weak(head, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
-        }
-    }
-
-    pub fn pop<'n>(&self, next_of: impl Fn(u32) -> &'n AtomicU32) -> Option<u32> {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            let top = (head & STACK_TOP) as u32;
-            let i = top.checked_sub(1)?;
-            // The "next" read may belong to an element someone just popped and changed: then the head's change count changed too and the CAS below fails
-            let next = next_of(i).load(Ordering::Relaxed);
-            let new = ((head >> STACK_TAG_SHIFT).wrapping_add(1) << STACK_TAG_SHIFT) | u64::from(next);
-            match self.head.compare_exchange_weak(head, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(i),
-                Err(now) => head = now,
-            }
-        }
-    }
-
-    /// Take the whole stack at once, earliest push first. The taken elements belong to the caller only.
-    pub fn take_all<'n>(&self, next_of: impl Fn(u32) -> &'n AtomicU32) -> Vec<u32> {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            if head & STACK_TOP == 0 {
-                return Vec::new();
-            }
-            let new = (head >> STACK_TAG_SHIFT).wrapping_add(1) << STACK_TAG_SHIFT;
-            match self.head.compare_exchange_weak(head, new, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(now) => head = now,
-            }
-        }
-        let mut out = Vec::new();
-        let mut top = (head & STACK_TOP) as u32;
-        while let Some(i) = top.checked_sub(1) {
-            out.push(i);
-            top = next_of(i).load(Ordering::Relaxed);
-        }
-        out.reverse();
-        out
-    }
-}
-
-#[cfg(crossheap)]
-/// A 32-bit word in shared memory used as a futex (without FUTEX_PRIVATE_FLAG, so it works across processes). Under Miri it degrades to yielding.
-pub trait FutexWord {
-    /// Sleep while the word still equals `expected`, at most `timeout` (waking does not guarantee the word changed; the caller checks again).
-    fn wait(&self, expected: u32, timeout: Duration);
-    /// Wake every thread sleeping on this word (in any process).
-    fn wake_all(&self);
-}
-
-#[cfg(all(crossheap, not(miri)))]
-impl FutexWord for AtomicU32 {
-    fn wait(&self, expected: u32, timeout: Duration) {
-        let ts = libc::timespec { tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX), tv_nsec: timeout.subsec_nanos().into() };
-        // SAFETY: the word stays valid in shared memory; FUTEX_WAIT only reads it
-        unsafe { libc::syscall(libc::SYS_futex, self.as_ptr(), libc::FUTEX_WAIT, expected, &raw const ts) };
-    }
-
-    fn wake_all(&self) {
-        // SAFETY: as above
-        unsafe { libc::syscall(libc::SYS_futex, self.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
-    }
-}
-
-#[cfg(all(crossheap, miri))]
-impl FutexWord for AtomicU32 {
-    fn wait(&self, _: u32, _: Duration) {
-        std::thread::yield_now();
-    }
-
-    fn wake_all(&self) {}
-}
-
-/// Backoff before trying again after a collector gave up its claim: a random duration (to stagger collectors contending at the same time so they do not collide every time),
-/// with a cap that doubles each time, up to [`Retry::MAX`].
-#[cfg(crossheap)]
-pub struct Retry {
-    round: u32,
-    /// Each collector's own random source (std's random seed), no global state
-    seed: std::collections::hash_map::RandomState,
-}
-
-#[cfg(crossheap)]
-impl Retry {
-    /// Cap of the first backoff
-    const BASE: Duration = Duration::from_millis(2);
-    /// Ceiling of the backoff cap
-    const MAX: Duration = Duration::from_millis(200);
-
-    pub fn new() -> Self {
-        Self { round: 0, seed: std::collections::hash_map::RandomState::new() }
-    }
-
-    pub fn pause(&mut self) {
-        let cap = Self::BASE.saturating_mul(1 << self.round.min(16)).min(Self::MAX);
-        let nanos = u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX).max(1);
-        let jitter = std::hash::BuildHasher::hash_one(&self.seed, self.round) % nanos;
-        std::thread::sleep(Duration::from_nanos(jitter));
-        self.round += 1;
     }
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/bell.rs"]
 mod bell;
+
+#[cfg(test)]
+#[path = "../tests/unit/turns.rs"]
+mod turns;

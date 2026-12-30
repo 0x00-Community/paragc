@@ -1,4 +1,4 @@
-//! `#[derive(Trace)]`: traces (`trace`) and relocates (`relocate`, rewriting edges during evacuating collections) field by field; `NO_EDGES` is the AND over all fields.
+//! `#[derive(Trace)]`: traces (`trace`) and relocates (`relocate`, rewriting edges during evacuating collections) field by field; `NO_EDGES` and `SELF_CONTAINED` are the AND over all fields.
 //!
 //! By default it also checks that the type does not implement `Drop` (finalization order is unspecified, so `Drop` could touch an already finalized object);
 //! when you really need one, write `#[trace(unsafe_drop)]` and guarantee that `Drop` touches no `ScopeLocal`.
@@ -6,75 +6,6 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Ident, Type, parse_macro_input, parse_quote};
-
-/// `#[derive(Shared)]`: a type that can live in a public heap (on shared memory, possibly read and collected by other processes). Requires `#[repr(C)]` (so the layout agrees across processes and binaries);
-/// structs only. Generates the pointer map (the offset of every pointer-slot field, expanding nested types and fixed-size arrays). `CrossHeapScope::alloc` checks at compile time that there is no destructor.
-#[proc_macro_derive(Shared)]
-pub fn derive_shared(input: TokenStream) -> TokenStream {
-    SharedDerive::from(parse_macro_input!(input as DeriveInput)).expand().unwrap_or_else(syn::Error::into_compile_error).into()
-}
-
-struct SharedDerive {
-    input: DeriveInput,
-}
-
-impl From<DeriveInput> for SharedDerive {
-    fn from(input: DeriveInput) -> Self {
-        Self { input }
-    }
-}
-
-impl SharedDerive {
-    /// Whether there is `#[repr(C)]` (possibly together with `align(..)` and the like).
-    fn repr_c(&self) -> syn::Result<bool> {
-        let mut found = false;
-        for attr in self.input.attrs.iter().filter(|a| a.path().is_ident("repr")) {
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("C") {
-                    found = true;
-                }
-                // align(N) and other forms with arguments: consume the arguments
-                if meta.input.peek(syn::token::Paren) {
-                    let content;
-                    syn::parenthesized!(content in meta.input);
-                    let _: Tokens = content.parse()?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(found)
-    }
-
-    fn expand(&self) -> syn::Result<Tokens> {
-        let name = &self.input.ident;
-        let Data::Struct(s) = &self.input.data else {
-            return Err(syn::Error::new(Span::call_site(), "derive(Shared) only supports structs"));
-        };
-        if !self.repr_c()? {
-            return Err(syn::Error::new(Span::call_site(), "public heap types need #[repr(C)] (so the layout agrees across processes and binaries)"));
-        }
-        let members: Vec<syn::Member> = s.fields.iter().enumerate().map(|(i, f)| f.ident.clone().map_or_else(|| syn::Member::Unnamed(syn::Index::from(i)), syn::Member::Named)).collect();
-        let types: Vec<&Type> = s.fields.iter().map(|f| &f.ty).collect();
-        let mut generics = self.input.generics.clone();
-        let params: Vec<Ident> = generics.type_params().map(|p| p.ident.clone()).collect();
-        let where_clause = generics.make_where_clause();
-        for p in params {
-            where_clause.predicates.push(parse_quote!(#p: ::paragc::Shared));
-        }
-        let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-        Ok(quote! {
-            // SAFETY: reports the pointer slots field by field
-            unsafe impl #impl_generics ::paragc::Shared for #name #ty_generics #where_clause {
-                const NO_EDGES: bool = true #(&& <#types as ::paragc::Shared>::NO_EDGES)*;
-
-                #[allow(unused_variables)]
-                fn edges(__map: &mut ::paragc::EdgeMap, __at: u32) {
-                    #(<#types as ::paragc::Shared>::edges(__map, __at + ::paragc::EdgeMap::offset(::core::mem::offset_of!(Self, #members)));)*
-                }
-            }
-        })
-    }
-}
 
 #[proc_macro_derive(Trace, attributes(trace))]
 pub fn derive_trace(input: TokenStream) -> TokenStream {
@@ -144,6 +75,24 @@ impl Derive {
         }
     }
 
+    /// The definition as text, without the attributes that do not change what the type looks like.
+    fn definition(&self) -> String {
+        let mut input = self.input.clone();
+        input.attrs.retain(|a| a.path().is_ident("repr"));
+        let fields = match &mut input.data {
+            Data::Struct(s) => s.fields.iter_mut().collect(),
+            Data::Enum(e) => {
+                e.variants.iter_mut().for_each(|v| v.attrs.clear());
+                e.variants.iter_mut().flat_map(|v| v.fields.iter_mut()).collect()
+            }
+            Data::Union(_) => Vec::new(),
+        };
+        for f in fields {
+            f.attrs.clear();
+        }
+        quote!(#input).to_string()
+    }
+
     fn expand(&self) -> syn::Result<Tokens> {
         let name = &self.input.ident;
         let mut generics = self.input.generics.clone();
@@ -155,6 +104,7 @@ impl Derive {
         let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
         let (arms, types) = self.arms_and_types()?;
+        let definition = self.definition();
         let trace_arms = arms.iter().map(|Arm { pattern, bindings }| quote!(#pattern => { #(::paragc::Trace::trace(#bindings, __t);)* }));
         let relocate_arms = arms.iter().map(|Arm { pattern, bindings }| quote!(#pattern => { #(::paragc::Trace::relocate(#bindings, __t);)* }));
         let no_drop = if self.unsafe_drop()? {
@@ -174,6 +124,14 @@ impl Derive {
             // SAFETY: traces field by field
             unsafe impl #impl_generics ::paragc::Trace for #name #ty_generics #where_clause {
                 const NO_EDGES: bool = true #(&& <#types as ::paragc::Trace>::NO_EDGES)*;
+                const SELF_CONTAINED: bool = true #(&& <#types as ::paragc::Trace>::SELF_CONTAINED)*;
+
+                fn describe(__d: &mut ::paragc::Description) {
+                    if <Self as ::paragc::Trace>::SELF_CONTAINED {
+                        __d.text(#definition);
+                        #(__d.field::<#types>();)*
+                    }
+                }
 
                 #[allow(unused_variables)]
                 fn trace(&self, __t: &mut ::paragc::Tracer<'_>) {
