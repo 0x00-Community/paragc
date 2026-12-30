@@ -10,15 +10,13 @@
 //!
 //! Hooks sit in a function table ([`FnTable`]) under a number the host picks. Usage is looked at when a block is taken, a large object made, bytes charged and a sweep
 //! finished; a table without hooks costs one length check there.
-use core::marker::PhantomData;
 use core::num::NonZeroUsize;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
 
-use functable::{FnSet, FnTable, Obj, This};
+use functable::FnTable;
 
 use crate::layout::BLOCK;
 
@@ -192,63 +190,8 @@ impl Footprint {
     }
 }
 
-/// What the table calls; every fitting closure is one.
-trait SuHook {
-    fn call(&self, event: &SuEvent);
-}
-
-impl<F: Fn(&SuEvent)> SuHook for F {
-    fn call(&self, event: &SuEvent) {
-        self(event);
-    }
-}
-
-/// The functions of a [`SuHook`] whose type is forgotten.
-#[derive(Clone, Copy, FnSet)]
-#[fnset(SuHook + Send + Sync)]
-struct SuHookFns {
-    call: fn(This<'_>, &SuEvent),
-}
-
-/// An owned hook of any type.
-struct Hook<'heap> {
-    obj: Obj<'heap, SuHookFns>,
-    /// The box `obj` points into, and what frees it
-    owned: NonNull<()>,
-    free: unsafe fn(NonNull<()>),
-    _owns: PhantomData<&'heap ()>,
-}
-
-// SAFETY: it owns a hook that is Send + Sync (required by `Hook::new`), and is dropped only once
-unsafe impl Send for Hook<'_> {}
-// SAFETY: as above
-unsafe impl Sync for Hook<'_> {}
-
-impl<'heap> Hook<'heap> {
-    fn new<H: SuHook + Send + Sync + 'heap>(hook: H) -> Self {
-        /// SAFETY (caller): `p` is a `Box<H>` given up with `Box::into_raw`, not used again.
-        unsafe fn free<H>(p: NonNull<()>) {
-            // SAFETY: see above
-            drop(unsafe { Box::from_raw(p.cast::<H>().as_ptr()) });
-        }
-        let owned = NonNull::from(Box::leak(Box::new(hook)));
-        // SAFETY: the box stays where it is until this is dropped, and `obj` is not handed out
-        let obj = Obj::new(unsafe { owned.as_ref() });
-        Self { obj, owned: owned.cast(), free: free::<H>, _owns: PhantomData }
-    }
-
-    fn call(&self, event: &SuEvent) {
-        let (fns, this) = self.obj.parts();
-        (fns.call)(this, event);
-    }
-}
-
-impl Drop for Hook<'_> {
-    fn drop(&mut self) {
-        // SAFETY: from `Hook::new`, with the type it was made of
-        unsafe { (self.free)(self.owned) };
-    }
-}
+/// What [`StorageUnits::watch`] is given.
+type Hook<'heap> = Box<dyn Fn(&SuEvent) + Send + Sync + 'heap>;
 
 /// How many parts the time of [`SuEdge::Growth`] is cut into.
 const PARTS: usize = 8;
@@ -407,7 +350,7 @@ impl<'heap> StorageUnits<'heap> {
     /// Set the hook under `watch`, in place of the one there.
     pub fn watch(&mut self, watch: u32, trigger: SuTrigger, levels: &[NonZeroUsize], hook: impl Fn(&SuEvent) + Send + Sync + 'heap, blocks: usize) {
         let levels = levels.iter().map(|_| Level { su: AtomicUsize::new(0), progress: Progress::new(trigger.edge) }).zip(levels);
-        let mut entry = Watch { measure: trigger.measure, levels: Box::default(), hook: Hook::new(hook) };
+        let mut entry = Watch { measure: trigger.measure, levels: Box::default(), hook: Box::new(hook) };
         let used = entry.measured(self.footprint.usage(blocks));
         entry.levels = levels
             .map(|(level, &su)| {
@@ -446,7 +389,7 @@ impl<'heap> StorageUnits<'heap> {
             let used = entry.measured(usage);
             for (level, at) in entry.levels.iter().enumerate() {
                 if let Some(su) = at.sees(used) {
-                    entry.hook.call(&SuEvent { watch, level, su, usage });
+                    (entry.hook)(&SuEvent { watch, level, su, usage });
                 }
             }
         }

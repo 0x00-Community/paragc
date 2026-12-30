@@ -101,18 +101,12 @@ const BUSY: u32 = 1 << 30;
 /// Epoch ceiling (must not reach the BUSY / FORWARDED bits)
 pub const MAX_EPOCH: u32 = BUSY - 1;
 
-/// The start of an object header: the mark word and the info word. Blocks and lines look only at this part.
 #[repr(C)]
-pub struct Core {
+pub struct Header {
     /// The epoch of the last mark, or BUSY / FORWARDED
     mark: AtomicU32,
     /// Size (including the header: granules, or lines for a large object), reference count, count parity, large-object bit (see [`SIZE_BITS`] and the rest)
     info: AtomicU32,
-}
-
-#[repr(C)]
-pub struct Header {
-    core: Core,
     /// The number of the object's type ([`Types`]), with [`FINALIZE`] when it has a destructor. Once moved, the new address: nobody asks a moved object for its type.
     /// Atomic because a thread may borrow the header while another, which claimed the object, writes here
     what: AtomicU64,
@@ -135,24 +129,20 @@ pub enum Claim {
     Moved(*const Header),
 }
 
-impl core::ops::Deref for Header {
-    type Target = Core;
-
-    fn deref(&self) -> &Core {
-        &self.core
-    }
-}
-
 impl Header {
-    /// `mark`: the initial mark epoch.
+    /// `mark`: the initial mark epoch. `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory), and for a large object a whole number of lines ([`Header::large_bytes`]).
     pub fn new<T: Trace>(types: &Types, bytes: usize, large: bool, mark: u32) -> Self {
         let info = TypeInfo::of::<T>();
         let what = u64::from(types.number(info)) | if info.drop.is_some() { FINALIZE } else { 0 };
-        Self { core: Core::new(bytes, large, mark), what: AtomicU64::new(what) }
+        let unit = Self::unit(large);
+        debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(unit) && (large || bytes <= LARGE), "allocation checks and rounds the size first");
+        #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK units")]
+        let units = (bytes / unit) as u32;
+        Self { mark: AtomicU32::new(mark), info: AtomicU32::new(units | if large { LARGE_BIT } else { 0 }), what: AtomicU64::new(what) }
     }
 
     /// The object's type. Not for moved objects.
-    fn info(&self, types: &Types) -> &'static TypeInfo {
+    pub fn info(&self, types: &Types) -> &'static TypeInfo {
         #[expect(clippy::cast_possible_truncation, reason = "the number is the low half")]
         types.info(self.what.load(Ordering::Relaxed) as u32)
     }
@@ -165,17 +155,6 @@ impl Header {
     /// Find the header from a data pointer.
     pub fn of(data: *const u8) -> *const Self {
         data.wrapping_sub(HEADER).cast()
-    }
-}
-
-impl Core {
-    /// `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory), and for a large object a whole number of lines ([`Core::large_bytes`]).
-    pub fn new(bytes: usize, large: bool, mark: u32) -> Self {
-        let unit = Self::unit(large);
-        debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(unit) && (large || bytes <= LARGE), "allocation checks and rounds the size first");
-        #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK units")]
-        let units = (bytes / unit) as u32;
-        Self { mark: AtomicU32::new(mark), info: AtomicU32::new(units | if large { LARGE_BIT } else { 0 }) }
     }
 
     /// The size a large object of `bytes` bytes takes: whole lines, the unit its header counts in.
@@ -222,7 +201,7 @@ impl Core {
         }
     }
 
-    /// As [`Core::rc_inc`], but the caller guarantees it is the only one changing counts right now (single-threaded marking: mutators do not touch counts and the decrement queue is empty):
+    /// As [`Header::rc_inc`], but the caller guarantees it is the only one changing counts right now (single-threaded marking: mutators do not touch counts and the decrement queue is empty):
     /// a plain read, compute and write instead of a locked atomic read-modify-write (once per edge while recounting; that is what single-threaded marking saves).
     pub fn rc_inc_exclusive(&self, parity: bool) {
         let parity = if parity { PARITY_BIT } else { 0 };
@@ -260,7 +239,7 @@ impl Core {
         self.info.try_update(Ordering::AcqRel, Ordering::Relaxed, |word| Some((word & !(RC_MASK | PARITY_BIT)) | parity | RC_MASK)).ok();
     }
 
-    /// The count is stuck with this parity (see [`Core::rc_stick`]): sticking it again would change nothing.
+    /// The count is stuck with this parity (see [`Header::rc_stick`]): sticking it again would change nothing.
     pub fn rc_stuck(&self, parity: bool) -> bool {
         let parity = if parity { PARITY_BIT } else { 0 };
         let word = self.info.load(Ordering::Relaxed);
@@ -283,9 +262,7 @@ impl Core {
     pub fn set_mark(&self, epoch: u32) {
         self.mark.store(epoch, Ordering::Release);
     }
-}
 
-impl Header {
     /// Evacuation: claim the right to copy; wait while someone else is copying, and get the new address once someone else has moved it.
     pub fn claim(&self) -> Claim {
         let backoff = Backoff::new();
@@ -310,7 +287,7 @@ impl Header {
         let this = unsafe { &*this };
         // Other threads do not use this word before seeing FORWARDED (Release / Acquire)
         this.what.store(to.expose_provenance() as u64, Ordering::Relaxed);
-        this.core.mark.store(FORWARDED, Ordering::Release);
+        this.mark.store(FORWARDED, Ordering::Release);
     }
 
     /// After marking: the current header if alive (the new header if moved), None if not marked with `epoch`.
@@ -441,7 +418,7 @@ impl Block {
                 bits &= bits - 1;
                 let p = self.base().wrapping_add((w * BITS + bit) * GRANULE);
                 // SAFETY: the places marked in the start bitmap hold objects not yet finalized
-                let h = unsafe { &*p.cast::<Core>() };
+                let h = unsafe { &*p.cast::<Header>() };
                 if h.is_marked(epoch) {
                     self.mark_lines(p, h.bytes(), epoch);
                     live += h.bytes();

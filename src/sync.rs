@@ -1,4 +1,4 @@
-//! Concurrency primitives: the collector thread [`Pool`], the append-only segmented vector [`SegVec`] and the push-only list [`PushList`].
+//! Concurrency primitives: the collector thread [`Pool`], the append-only segmented vector [`SegVec`].
 //!
 //! A resident thread pool for collection: the heap's first collection starts `threads − 1` worker threads that live until the heap is dropped; the calling thread itself is worker 0.
 //!
@@ -6,7 +6,7 @@
 //! - Idle workers spin with backoff (crossbeam `Backoff`) and then `thread::park` (a futex, not a lock), so no CPU is wasted
 //! - When every participant is done, the last one wakes the caller; a panic in a worker is re-raised in the caller
 //!
-//! Two lock-free structures used inside the heap: the append-only segmented vector [`SegVec`] and the push-only / take-all list [`PushList`].
+//! [`PerWorker`]: a place for each worker of a round.
 use core::any::Any;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -178,9 +178,12 @@ impl Team<'_> {
         if n == 1 {
             return vec![f(0)];
         }
-        let slots: Vec<UnsafeCell<Option<R>>> = (0..n).map(|_| UnsafeCell::new(None)).collect();
-        let slots = Slots(&slots);
-        let job = |me: usize| slots.put(me, f(me));
+        let results = PerWorker::empty(n);
+        let job = |me: usize| {
+            let result = f(me);
+            // SAFETY: on the thread of worker `me`
+            unsafe { results.put(me, result) };
+        };
         let job: &(dyn Fn(usize) + Sync) = &job;
         let shared = &*self.pool.shared;
         // SAFETY: the previous round is fully done (one team at a time, one round at a time), so no worker reads job / caller now;
@@ -211,7 +214,8 @@ impl Team<'_> {
             resume_unwind(e);
         }
         assert!(!shared.panicked.load(Ordering::Acquire), "a collector thread panicked");
-        slots.take()
+        // SAFETY: every worker is done
+        (0..n).map(|me| unsafe { results.take(me) }.expect("every worker id wrote a result")).collect()
     }
 }
 
@@ -223,22 +227,43 @@ impl Drop for Team<'_> {
     }
 }
 
-/// Result slots: one per worker id; each thread writes only its own.
-struct Slots<'a, R>(&'a [UnsafeCell<Option<R>>]);
+/// A place for each worker id, which only that worker's thread touches during a round, and the calling thread between rounds.
+pub struct PerWorker<T>(Vec<CachePadded<UnsafeCell<Option<T>>>>);
 
-// SAFETY: each slot is written by one thread only, and read after all writes are done
-unsafe impl<R: Send> Sync for Slots<'_, R> {}
+// SAFETY: a place is used by one thread at a time (see `take` and `put`), and rounds begin and end with synchronization
+unsafe impl<T: Send> Sync for PerWorker<T> {}
 
-impl<R> Slots<'_, R> {
-    fn put(&self, me: usize, r: R) {
-        // SAFETY: each worker id has one thread writing its own slot, read after everyone is done
-        unsafe { *self.0[me].get() = Some(r) };
+impl<T> Default for PerWorker<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> FromIterator<T> for PerWorker<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self(iter.into_iter().map(|v| CachePadded::new(UnsafeCell::new(Some(v)))).collect())
+    }
+}
+
+impl<T> PerWorker<T> {
+    fn empty(workers: usize) -> Self {
+        Self((0..workers).map(|_| CachePadded::new(UnsafeCell::new(None))).collect())
     }
 
-    /// Take the results once everyone is done.
-    fn take(&self) -> Vec<R> {
-        // SAFETY: every worker is done, no concurrent writes
-        self.0.iter().map(|s| unsafe { (*s.get()).take() }.expect("every worker id wrote a result")).collect()
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// What is in the place of worker `me`; None when it was taken, or there is no such place. SAFETY (caller): this is the thread of worker `me`, or no round is on.
+    pub unsafe fn take(&self, me: usize) -> Option<T> {
+        // SAFETY: see above
+        self.0.get(me).and_then(|place| unsafe { (*place.get()).take() })
+    }
+
+    /// SAFETY (caller): as for [`PerWorker::take`].
+    pub unsafe fn put(&self, me: usize, value: T) {
+        // SAFETY: see above
+        unsafe { *self.0[me].get() = Some(value) };
     }
 }
 
@@ -473,58 +498,15 @@ impl<T> Drop for SegVec<T> {
     }
 }
 
-struct Node<T> {
-    value: T,
-    next: *mut Node<T>,
-}
-
-/// A lock-free push-only, take-all list (the Treiber stack head is only ever swapped to empty, so there is no ABA).
-pub struct PushList<T> {
-    head: AtomicPtr<Node<T>>,
-}
-
-// SAFETY: nodes pass as a whole from pushers to the taker
-unsafe impl<T: Send> Sync for PushList<T> {}
-// SAFETY: as above
-unsafe impl<T: Send> Send for PushList<T> {}
-
-impl<T> Default for PushList<T> {
-    fn default() -> Self {
-        Self { head: AtomicPtr::new(null_mut()) }
-    }
-}
-
-impl<T> PushList<T> {
-    pub fn push(&self, value: T) {
-        let node = Box::into_raw(Box::new(Node { value, next: null_mut() }));
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            // SAFETY: the node is not published yet, only this thread touches it
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
+/// Empty a queue.
+pub fn drain<T>(queue: &Injector<T>) -> Vec<T> {
+    let mut out = Vec::new();
+    loop {
+        match queue.steal() {
+            Steal::Success(v) => out.push(v),
+            Steal::Retry => {}
+            Steal::Empty => return out,
         }
-    }
-
-    /// Take everything (latest push first).
-    pub fn take(&self) -> Vec<T> {
-        let mut p = self.head.swap(null_mut(), Ordering::AcqRel);
-        let mut out = Vec::new();
-        while !p.is_null() {
-            // SAFETY: the whole chain was just swapped out and belongs to this thread; nodes come from push's Box
-            let node = unsafe { Box::from_raw(p) };
-            p = node.next;
-            out.push(node.value);
-        }
-        out
-    }
-}
-
-impl<T> Drop for PushList<T> {
-    fn drop(&mut self) {
-        drop(self.take());
     }
 }
 

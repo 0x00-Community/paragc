@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 extern crate self as paragc;
 
+mod bump;
 mod handle;
 mod heap;
 mod layout;

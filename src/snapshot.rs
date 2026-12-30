@@ -6,7 +6,7 @@ use std::collections::hash_map::Entry;
 use crossbeam_deque::Worker;
 
 use crate::layout::Header;
-use crate::mark::{Listing, Tracer, TracerInternal};
+use crate::mark::{Mode, Round, Tracer};
 use crate::types::Types;
 
 /// An object of a [`Snapshot`].
@@ -55,14 +55,14 @@ impl Snapshot {
         let work = Worker::new_lifo();
         while let Some(&(header, holder)) = found.get(snapshot.objects.len()) {
             let this = snapshot.objects.len();
-            let mut listing = Listing::default();
+            let mut holds = Vec::new();
             // SAFETY: a root, or held by a live object (see above)
-            unsafe { Header::visit(header, types, &mut Tracer::listing(&work, types, &mut listing)) };
+            unsafe { Header::visit(header, types, &mut Tracer::new(&work, Round::new(types, 0), Mode::List(&mut holds))) };
             let from = snapshot.holds.len();
-            snapshot.holds.extend(listing.holds.into_iter().map(|held| number(held, Some(this), &mut found)));
+            snapshot.holds.extend(holds.into_iter().map(|held| number(held, Some(this), &mut found)));
             // SAFETY: as above
-            let bytes = unsafe { &*header }.bytes();
-            snapshot.objects.push(SnapshotObject { address: Header::data(header).addr(), type_name: listing.type_name, bytes, holds: from..snapshot.holds.len(), holder });
+            let object = unsafe { &*header };
+            snapshot.objects.push(SnapshotObject { address: Header::data(header).addr(), type_name: (object.info(types).name)(), bytes: object.bytes(), holds: from..snapshot.holds.len(), holder });
         }
         snapshot
     }

@@ -15,11 +15,11 @@ use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::heap::{HeapInternal, ScopeInternal};
+use crossbeam_deque::Injector;
+
 use crate::layout::Header;
-use crate::mark::TracerInternal;
-use crate::sync::{PushList, SegVec};
-use crate::{Heap, Scope, Trace, Tracer};
+use crate::sync::{SegVec, drain};
+use crate::{Scope, Trace};
 
 /// Brand: `'scope` is invariant, so a `ScopeLocal` cannot escape the [`crate::Heap::scope`] closure.
 pub type Invariant<'scope> = PhantomData<Cell<&'scope ()>>;
@@ -55,31 +55,17 @@ impl<T> Clone for ScopeLocal<'_, '_, T> {
 
 impl<T> Copy for ScopeLocal<'_, '_, T> {}
 
-/// [`ScopeLocal`] operations for this crate only: the trait lives in a private module and is not exported, so it is unreachable outside the crate.
-pub trait ScopeLocalInternal {
-    type Data;
-
-    /// # Safety
-    /// `ptr` is the data pointer of a live object in this heap, with the correct brand.
-    unsafe fn from_data(ptr: *mut Self::Data) -> Self;
-
-    fn header(self) -> *const Header;
-}
-
-impl<T> ScopeLocalInternal for ScopeLocal<'_, '_, T> {
-    type Data = T;
-
-    unsafe fn from_data(ptr: *mut T) -> Self {
-        // SAFETY: see the trait's documentation
+impl<'heap, 'scope, T> ScopeLocal<'heap, 'scope, T> {
+    /// SAFETY (caller): `ptr` is the data pointer of a live object in this heap, with the correct brand.
+    pub(crate) unsafe fn from_data(ptr: *mut T) -> Self {
+        // SAFETY: a data pointer is non-null
         Self { ptr: unsafe { NonNull::new_unchecked(ptr) }, _brand: PhantomData }
     }
 
-    fn header(self) -> *const Header {
+    pub(crate) fn header(self) -> *const Header {
         Header::of(self.ptr.as_ptr().cast())
     }
-}
 
-impl<'heap, 'scope, T> ScopeLocal<'heap, 'scope, T> {
     pub fn as_ptr(self) -> *const T {
         self.ptr.as_ptr()
     }
@@ -308,6 +294,11 @@ impl<'heap, 'scope, T> Slot<'heap, 'scope, T> {
         v.map_or(0, |g| RAW_TAG | g.ptr.as_ptr().expose_provenance() as u64)
     }
 
+    pub(crate) fn raw_slot(&self) -> &RawSlot {
+        // SAFETY: Slot and RawSlot are both repr(C) with fields of the same types in the same order
+        unsafe { &*(&raw const *self).cast::<RawSlot>() }
+    }
+
     fn wrap(word: u64) -> Option<ScopeLocal<'heap, 'scope, T>> {
         // SAFETY: the slot only ever held Gcs of the same brand, and the object is referenced by the slot's object
         word_pointer(word).map(|p| unsafe { ScopeLocal::from_data(p.cast()) })
@@ -379,7 +370,7 @@ impl<'heap> WordSlot<'heap, '_> {
         *self.word.get_mut() = word;
     }
 
-    fn raw_slot(&self) -> &RawSlot {
+    pub(crate) fn raw_slot(&self) -> &RawSlot {
         // SAFETY: WordSlot and RawSlot are both repr(C) with fields of the same types in the same order
         unsafe { &*(&raw const *self).cast::<RawSlot>() }
     }
@@ -388,34 +379,6 @@ impl<'heap> WordSlot<'heap, '_> {
 impl fmt::Debug for WordSlot<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "WordSlot({:#x})", self.get())
-    }
-}
-
-/// [`WordSlot`] operations for this crate only.
-pub trait WordSlotInternal {
-    fn raw(&self) -> &RawSlot;
-}
-
-impl WordSlotInternal for WordSlot<'_, '_> {
-    fn raw(&self) -> &RawSlot {
-        self.raw_slot()
-    }
-}
-
-/// [`Slot`] operations for this crate only (as [`ScopeLocalInternal`]).
-pub trait SlotInternal<'scope> {
-    type Data;
-
-    /// The type-erased view.
-    fn raw_slot(&self) -> &RawSlot;
-}
-
-impl<'scope, T> SlotInternal<'scope> for Slot<'_, 'scope, T> {
-    type Data = T;
-
-    fn raw_slot(&self) -> &RawSlot {
-        // SAFETY: Slot and RawSlot are both repr(C) with fields of the same types in the same order
-        unsafe { &*(&raw const *self).cast::<RawSlot>() }
     }
 }
 
@@ -466,7 +429,7 @@ pub struct RootTable {
     /// One slot per root
     slots: SegVec<Entry>,
     /// Slot indexes returned by dropped handles (merged into ready at the next collection)
-    returned: PushList<usize>,
+    returned: Injector<usize>,
     /// Reusable free slot indexes: changed only during collection, read only during a scope
     ready: UnsafeCell<Vec<usize>>,
     /// Next index of ready not yet taken
@@ -531,7 +494,7 @@ impl RootTable {
         let ready = unsafe { &mut *self.ready.get() };
         let used = self.cursor.swap(0, Ordering::AcqRel).min(ready.len());
         ready.drain(..used);
-        ready.extend(self.returned.take());
+        ready.extend(drain(&self.returned));
     }
 
     /// The objects of the non-empty entries.
@@ -625,32 +588,23 @@ impl<T> core::hash::Hash for Handle<'_, '_, T> {
     }
 }
 
-/// Operations for this crate only.
-pub trait HandleInternal {
+impl<'heap, 'scope, T> Handle<'heap, 'scope, T> {
     /// SAFETY (caller): `entry` is an entry of the heap's handle table holding an object of type `T`.
-    unsafe fn from_entry(entry: &Entry) -> Self;
-
-    /// The entry's current header.
-    fn header(self) -> *const Header;
-}
-
-impl<T> HandleInternal for Handle<'_, '_, T> {
-    unsafe fn from_entry(entry: &Entry) -> Self {
+    pub(crate) unsafe fn from_entry(entry: &Entry) -> Self {
         Self { entry: NonNull::from(entry), _brand: PhantomData }
     }
 
-    fn header(self) -> *const Header {
+    /// The entry's current header.
+    pub(crate) fn header(self) -> *const Header {
         // SAFETY: entries live as long as the heap, and the brand keeps this handle inside one of its scopes
         unsafe { self.entry.as_ref() }.load()
     }
-}
 
-impl<'heap, 'scope, T> Handle<'heap, 'scope, T> {
     /// The object. Objects do not move within a scope, so the `ScopeLocal` stays valid for the rest of it.
     #[inline]
     pub fn get(self) -> ScopeLocal<'heap, 'scope, T> {
         // SAFETY: a handle reachable inside a scope keeps its entry filled with a live object of type T
-        unsafe { ScopeLocal::from_data(Header::data(HandleInternal::header(self)).cast()) }
+        unsafe { ScopeLocal::from_data(Header::data(self.header()).cast()) }
     }
 
     /// The identity: the address of the entry. Never changes while the object lives; after the object dies the entry (and the id) may be reused by a new object.

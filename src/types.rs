@@ -8,7 +8,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::Trace;
-use crate::mark::{Tracer, TracerInternal};
+use crate::mark::Tracer;
 
 /// What this process knows about a type.
 pub struct TypeInfo {
@@ -17,12 +17,14 @@ pub struct TypeInfo {
     /// Finalizes the object's data; None when the type needs no destructor
     pub drop: Option<unsafe fn(*mut u8)>,
     pub name: fn() -> &'static str,
+    /// [`Trace::NO_EDGES`]
+    pub no_edges: bool,
 }
 
 struct InfoOf<T>(PhantomData<T>);
 
 impl<T: Trace> InfoOf<T> {
-    const INFO: TypeInfo = TypeInfo { visit: visit_as::<T>, drop: if needs_drop::<T>() { Some(drop_as::<T>) } else { None }, name: type_name::<T> };
+    const INFO: TypeInfo = TypeInfo { visit: visit_as::<T>, drop: if needs_drop::<T>() { Some(drop_as::<T>) } else { None }, name: type_name::<T>, no_edges: T::NO_EDGES };
 }
 
 impl TypeInfo {
@@ -33,11 +35,6 @@ impl TypeInfo {
 
 /// SAFETY (caller): `data` points at a live `T`; in relocating mode the caller holds it exclusively (no mutators, no other collector thread touches its data)
 unsafe fn visit_as<T: Trace>(data: *mut u8, t: &mut Tracer<'_>) {
-    #[cfg(debug_assertions)]
-    if t.asks_leaf::<T>() {
-        return;
-    }
-    t.is_a::<T>();
     if t.relocating() {
         // SAFETY: see above
         unsafe { &mut *data.cast::<T>() }.relocate(t);

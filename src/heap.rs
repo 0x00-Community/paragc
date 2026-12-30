@@ -23,15 +23,15 @@ use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::CachePadded;
 
 use crate::Handle;
-use crate::handle::{HandleInternal, Invariant, LOGGED, REMEMBERED, RawSlot, RootTable, ScopeLocalInternal, Tag};
-use crate::layout::Core;
+use crate::bump::Bump;
+use crate::handle::{Invariant, LOGGED, REMEMBERED, RawSlot, RootTable, Tag};
 use crate::layout::{BLOCK, Block, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
 use crate::mark::Marking;
 use crate::pages::Pages;
 use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
-use crate::sweep::{Large, Outcome, Releaser, Sink, Sweeper};
-use crate::sync::{Bell, Panics, Pool, SegVec};
+use crate::sweep::{Large, Outcome, Releaser, Sweeper};
+use crate::sync::{Bell, Panics, Pool, SegVec, drain};
 use crate::{ScopeLocal, Trace};
 
 pub struct Heap<'heap> {
@@ -382,7 +382,7 @@ impl<'heap> Heap<'heap> {
         self.rc_valid.store(false, Ordering::Release);
         // Logs from before the handshake recorded "last counted" under the old parity: if the object is alive it gets scanned and switched to counting the current value; if it died, settling it at the end
         // would subtract the old value from counts made by other edges in the new round ⇒ drop them (logged flags left on slots are cleared when scanning recounts them)
-        drop(Self::drain(&self.rc_log));
+        drop(drain(&self.rc_log));
         // SAFETY: the request is set and nobody is inside a scope ⇒ no mutators (dropping root handles is unaffected)
         let roots = unsafe { self.roots.settle() };
         Marking::seed(&self.pages.types, &self.grey, &roots, epoch);
@@ -403,7 +403,7 @@ impl<'heap> Heap<'heap> {
     /// Decrements apply only to objects alive this round (dead ones are about to be swept and must not be touched) and go on the queue for the background. SAFETY: see the caller (heap held exclusively).
     fn settle_concurrent_log(&mut self, epoch: u32) {
         let parity = *self.rc_parity.get_mut();
-        for addr in Self::drain(&self.rc_log) {
+        for addr in drain(&self.rc_log) {
             // SAFETY: the logged slot's object was reachable when written; the heap is held exclusively and sweeping has not started, so the memory is there
             let slot = unsafe { &*core::ptr::with_exposed_provenance::<RawSlot>(addr) };
             let (cur, prev) = slot.recount();
@@ -701,7 +701,7 @@ impl<'heap> Heap<'heap> {
         let swept = !self.decs.is_empty() || !self.sweeper.is_done();
         let parallel_drop = self.parallel_drop.load(Ordering::Relaxed);
         if !self.decs.is_empty() {
-            Releaser::new(&self.decs, &self.dirty, self.units.footprint(), &self.pages.types, &self.panics, self.epoch, self.rc_parity.load(Ordering::Acquire), parallel_drop).run(&self.pool, self.extent());
+            Releaser::new(self, self.epoch, self.rc_parity.load(Ordering::Acquire), parallel_drop).run(&self.pool, self.extent());
         }
         self.sweeper.finish(&self.pool, self, parallel_drop);
         // Dead objects of the last round are finalized, and with them their charges dropped: what is charged now survived it
@@ -828,7 +828,7 @@ impl<'heap> Heap<'heap> {
         } else {
             self.rc_roots.clear();
         }
-        for addr in Self::drain(&self.rc_log) {
+        for addr in drain(&self.rc_log) {
             // SAFETY: the logged slot's object was reachable when written and is not freed before this collection
             let slot = unsafe { &*core::ptr::with_exposed_provenance::<RawSlot>(addr) };
             if counting {
@@ -881,7 +881,7 @@ impl<'heap> Heap<'heap> {
     /// Blocks taken for allocation may hold unswept dead young objects (start bits still set): only recompute lines without putting them back on the available queue, and let the young sweep classify them
     fn recompute_dirty(&mut self) {
         let epoch = self.epoch;
-        let mut dirty = Self::drain(&self.dirty);
+        let mut dirty = drain(&self.dirty);
         dirty.sort_unstable_by_key(|b| b.line(0).addr());
         dirty.dedup();
         for b in dirty {
@@ -899,18 +899,6 @@ impl<'heap> Heap<'heap> {
         let allocated = core::mem::take(&mut self.young_allocated);
         let mode = YoungEvacuation::from(*self.young_evacuation.get_mut());
         if allocated > 0 && self.sweeper.live() * YOUNG_COPY_DEN > allocated * YOUNG_COPY_NUM { YoungEvacuation::Off } else { mode }
-    }
-
-    /// Empty a queue.
-    fn drain<T>(queue: &Injector<T>) -> Vec<T> {
-        let mut out = Vec::new();
-        loop {
-            match queue.steal() {
-                Steal::Success(v) => out.push(v),
-                Steal::Retry => {}
-                Steal::Empty => return out,
-            }
-        }
     }
 
     /// Full collection: [`Heap::finish_marking`], then finish sweeping right away (on return dead objects are finalized).
@@ -974,7 +962,7 @@ impl<'heap> Heap<'heap> {
         let targets = Injector::new();
         let evacuate = if marking == 0 { Self::pick_evacuation(&available, &targets) } else { 0 };
         // Black objects from concurrent marking: marked but never scanned, so they go on the grey queue for the final marking to scan once (only for counting)
-        for addr in Self::drain(&self.black) {
+        for addr in drain(&self.black) {
             self.grey.push(addr);
         }
         // Ephemeron keys are weak only stop-the-world: concurrent marking (and the end of it) keeps them strongly
@@ -1003,12 +991,12 @@ impl<'heap> Heap<'heap> {
     /// a stop-the-world one flips the count parity here (slots logged before marking: if their object is alive it is scanned and switched to the current value; if dead, nothing to do).
     fn begin_full(&mut self, concurrent: bool) {
         *self.broken.get_mut() = true;
-        drop(Self::drain(&self.dirty));
+        drop(drain(&self.dirty));
         let remembered = self.take_remembered();
         drop(remembered);
         self.young_since_full = 0;
         if !concurrent {
-            drop(Self::drain(&self.rc_log));
+            drop(drain(&self.rc_log));
             let parity = self.rc_parity.get_mut();
             *parity = !*parity;
         }
@@ -1017,7 +1005,7 @@ impl<'heap> Heap<'heap> {
 
     /// Take the remembered set; its slots are recorded again when written after this.
     fn take_remembered(&mut self) -> Vec<usize> {
-        let remembered = Self::drain(&self.remembered);
+        let remembered = drain(&self.remembered);
         for &addr in &remembered {
             // SAFETY: the slot lives in the object written to; that object was reachable when written and is not freed before this collection (see Scope::written)
             unsafe { &*core::ptr::with_exposed_provenance::<RawSlot>(addr) }.forget();
@@ -1027,7 +1015,7 @@ impl<'heap> Heap<'heap> {
 
     /// Take every available block out (after a full collection the sweeper reclassifies them and puts them back).
     fn take_available(&self) -> Vec<Block> {
-        let available = Self::drain(&self.available);
+        let available = drain(&self.available);
         for b in &available {
             b.unlist();
         }
@@ -1062,42 +1050,25 @@ impl<'heap> Heap<'heap> {
         self.collections += 1;
         self.last = Some(kind);
     }
-
 }
 
-/// Operations for this crate only: the trait lives in a private module and is not exported, so it is unreachable outside the crate.
-pub trait HeapInternal {
-    fn roots(&self) -> &Arc<RootTable>;
-
-    fn weaks(&self) -> &Arc<RootTable>;
-
-    fn handles(&self) -> &RootTable;
-
-    /// The heap's identity: the address of its root table (the heap itself may move).
-    fn id(&self) -> usize;
-}
-
-impl HeapInternal for Heap<'_> {
-    fn roots(&self) -> &Arc<RootTable> {
+/// For the rest of the crate.
+impl Heap<'_> {
+    pub(crate) fn roots(&self) -> &Arc<RootTable> {
         &self.roots
     }
 
-    fn weaks(&self) -> &Arc<RootTable> {
+    pub(crate) fn weaks(&self) -> &Arc<RootTable> {
         &self.weaks
     }
 
-    fn handles(&self) -> &RootTable {
-        &self.handles
-    }
-
+    /// The heap's identity: the address of its root table (the heap itself may move).
     fn id(&self) -> usize {
         Arc::as_ptr(&self.roots).addr()
     }
-}
 
-/// The sweeper hands a swept item back to the heap: blocks go into the block table and usable ones onto available; live large objects return to the large object table.
-impl Sink for Heap<'_> {
-    fn block(&self, outcome: Outcome) {
+    /// A block was swept: it goes into the block table, and onto `available` when it can be used.
+    pub(crate) fn block(&self, outcome: Outcome) {
         match outcome {
             Outcome::Usable(b) => {
                 self.blocks.push(b);
@@ -1113,19 +1084,32 @@ impl Sink for Heap<'_> {
         }
     }
 
-    fn large(&self, survivor: Large) {
+    /// A large object was swept and lives.
+    pub(crate) fn large(&self, survivor: Large) {
         self.large.push(survivor);
     }
 
-    fn footprint(&self) -> &Footprint {
+    pub(crate) fn footprint(&self) -> &Footprint {
         self.units.footprint()
     }
 
-    fn pages(&self) -> &Pages {
+    /// The memory and the types of the heap
+    pub(crate) fn pages(&self) -> &Pages {
         &self.pages
     }
 
-    fn panics(&self) -> &Panics {
+    /// Objects to decrement (header addresses)
+    pub(crate) fn decs(&self) -> &Injector<usize> {
+        &self.decs
+    }
+
+    /// An object in `b` was released: its lines are recomputed at the next pause.
+    pub(crate) fn released_in(&self, b: Block) {
+        self.dirty.push(b);
+    }
+
+    /// Where the panics of destructors go
+    pub(crate) fn panics(&self) -> &Panics {
         &self.panics
     }
 }
@@ -1244,67 +1228,6 @@ impl Tlab {
     }
 }
 
-/// A bump-allocation cursor: the current block, the line to search for holes from next, and the current hole's cursor and limit.
-struct Bump {
-    block: Cell<Option<Block>>,
-    line: Cell<usize>,
-    cursor: Cell<*mut u8>,
-    limit: Cell<*mut u8>,
-    /// Where in the current hole the bytes not yet reported by [`Bump::cut`] begin, and those cut from earlier holes
-    unreported: Cell<*mut u8>,
-    earlier: Cell<usize>,
-}
-
-impl Default for Bump {
-    fn default() -> Self {
-        Self { block: Cell::default(), line: Cell::default(), cursor: Cell::new(null_mut()), limit: Cell::new(null_mut()), unreported: Cell::new(null_mut()), earlier: Cell::default() }
-    }
-}
-
-impl Bump {
-    /// Bytes cut since the last call.
-    fn cut(&self) -> usize {
-        let cursor = self.cursor.get();
-        self.earlier.take() + (cursor.addr() - self.unreported.replace(cursor).addr())
-    }
-
-    /// Go on in the hole from `start` to `end`.
-    fn enter(&self, start: *mut u8, end: *mut u8) {
-        self.earlier.set(self.cut());
-        self.cursor.set(start);
-        self.unreported.set(start);
-        self.limit.set(end);
-    }
-
-    /// Cut it from the current hole if it fits.
-    fn fit(&self, bytes: usize) -> Option<*mut u8> {
-        let cursor = self.cursor.get();
-        (self.limit.get().addr() - cursor.addr() >= bytes).then(|| {
-            self.cursor.set(cursor.wrapping_add(bytes));
-            cursor
-        })
-    }
-
-    /// If the current hole is too small, find the next hole in the current block (skipping those too small), or take a new block with `acquire` when none is left.
-    fn take(&self, bytes: usize, epoch: u32, acquire: &impl Fn() -> Block) -> *mut u8 {
-        loop {
-            if let Some(p) = self.fit(bytes) {
-                return p;
-            }
-            if let Some(b) = self.block.get()
-                && let Some((start, end)) = b.hole(self.line.get(), epoch)
-            {
-                self.line.set(end);
-                self.enter(b.line(start), b.line(end));
-                continue;
-            }
-            self.block.set(Some(acquire()));
-            self.line.set(Block::FIRST_LINE);
-            self.enter(null_mut(), null_mut());
-        }
-    }
-}
-
 /// A new object's mark: equals no epoch (epochs start at 1) ⇒ young
 const YOUNG: u32 = 0;
 
@@ -1410,7 +1333,7 @@ pub struct Scope<'heap, 'life> {
 
 impl<'heap> Scope<'heap, '_> {
     #[inline]
-    fn heap(&self) -> &Heap<'heap> {
+    pub(crate) fn heap(&self) -> &Heap<'heap> {
         // SAFETY: the scope borrows the heap for its whole life
         unsafe { self.heap.as_ref() }
     }
@@ -1571,7 +1494,7 @@ impl<'heap> Scope<'heap, '_> {
 
     /// An entry in the private handle table for a new object.
     fn handle_for<'s, T: Trace + 's>(&'s self, gc: ScopeLocal<'heap, 's, T>) -> Handle<'heap, 's, T> {
-        let table = self.heap().handles();
+        let table = &self.heap().handles;
         let entry = table.slot(table.claim(gc.header()));
         // SAFETY: the entry lives in the heap's handle table (a segmented vector, never moved) and now holds this object
         unsafe { Handle::from_entry(entry) }
@@ -1608,7 +1531,7 @@ impl<'heap> Scope<'heap, '_> {
         const { assert!(align_of::<T>() <= GRANULE, "object data alignment must not exceed 8 bytes") };
         let bytes = AllocError::checked(HEADER + size_of::<T>(), tail)?;
         let large = bytes > LARGE;
-        let bytes = if large { Core::large_bytes(bytes) } else { bytes };
+        let bytes = if large { Header::large_bytes(bytes) } else { bytes };
         let (p, run) = if large {
             let p = self.heap().pages.take_run(bytes).ok_or(AllocError::OutOfMemory { bytes })?;
             (p.as_ptr(), Some(p.cast::<Header>()))
@@ -1654,28 +1577,13 @@ impl<'heap> Scope<'heap, '_> {
     }
 }
 
-/// Operations for this crate only: the trait lives in a private module and is not exported, so it is unreachable outside the crate.
-pub trait ScopeInternal<'heap> {
-    fn heap(&self) -> &Heap<'heap>;
-
+impl Scope<'_, '_> {
     /// Write barrier. During concurrent marking: the overwritten old value is marked and greyed if not yet marked (snapshot at the beginning).
-    /// Normally: when a young object (mark epoch not the last completed one) is written into a slot of an old object ([`RawSlot::is_young`] false), record the slot's address —
+    /// Normally: when a young object (mark epoch not the last completed one) is written into a slot of an old object ([`RawSlot::note`]), record the slot's address —
     /// that is the only way edges from old to young objects arise, and young collections start from these slots; slots in young objects need no record, as young collections reach them from the object. (During concurrent marking new objects are black and all old afterwards, so no record.)
     ///
     /// A counted slot (in an old object; young objects' slots are uncounted) written for the first time this round is also logged and settled at collection.
-    fn written(&self, slot: &RawSlot, old: Option<*const Header>, new: Option<*const Header>);
-
-    /// Read barrier (only during concurrent marking): a mutator got `h` from a weak reference; mark and grey it if not yet marked.
-    fn reached(&self, h: *const Header);
-}
-
-impl<'heap> ScopeInternal<'heap> for Scope<'heap, '_> {
-    #[inline]
-    fn heap(&self) -> &Heap<'heap> {
-        Scope::heap(self)
-    }
-
-    fn written(&self, slot: &RawSlot, old: Option<*const Header>, new: Option<*const Header>) {
+    pub(crate) fn written(&self, slot: &RawSlot, old: Option<*const Header>, new: Option<*const Header>) {
         let addr = (&raw const *slot).expose_provenance();
         let marking = self.marking.get();
         if let Some(epoch) = marking
@@ -1694,7 +1602,8 @@ impl<'heap> ScopeInternal<'heap> for Scope<'heap, '_> {
         }
     }
 
-    fn reached(&self, h: *const Header) {
+    /// Read barrier (only during concurrent marking): a mutator got `h` from a weak reference; mark and grey it if not yet marked.
+    pub(crate) fn reached(&self, h: *const Header) {
         if let Some(epoch) = self.marking.get() {
             self.heap().remember(h, epoch.get());
         }
