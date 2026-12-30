@@ -1,6 +1,7 @@
-//! Pointers and handles: [`ScopeLocal`] / [`Slot`] / [`ScopeGlobal`] / [`Weak`].
+//! Pointers and handles: [`ScopeLocal`] / [`Slot`] / [`ScopeGlobal`] / [`Weak`] / [`Fat`].
 //!
-//! The heap pointer [`ScopeLocal`] and the atomic pointer slot [`Slot`].
+//! Within its heap an object is pointed to by its address: a thin pointer, [`ScopeLocal`] or in an atomic slot [`Slot`]. From outside it is pointed to by a fat one, [`Fat`]: the number of the heap,
+//! and the object's place in that heap's table of handles.
 //!
 //! Roots: a [`ScopeGlobal`] is a strong handle that can be held outside a scope (and across threads); collection starts from all roots.
 //! A weak reference [`Weak`] can likewise be held outside a scope but keeps nothing alive: every collection clears unmarked targets after marking.
@@ -18,7 +19,8 @@ use std::sync::Arc;
 use crossbeam_deque::Injector;
 
 use crate::layout::Header;
-use crate::sync::{SegVec, drain};
+use crate::sync::{Global, Memory, SegVec, drain};
+use crate::types::TypeInfo;
 use crate::{Scope, Trace};
 
 /// Brand: `'scope` is invariant, so a `ScopeLocal` cannot escape the [`crate::Heap::scope`] closure.
@@ -248,6 +250,14 @@ impl RawSlot {
         let _ = self.counted.compare_exchange(UNCOUNTED, PROMOTED, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    /// The object, wherever it is, is `delta` bytes further on now, and nothing is known of its count.
+    pub fn shift(&self, delta: isize) {
+        if let Some(h) = self.current() {
+            self.relocate(h.wrapping_byte_offset(delta));
+        }
+        self.counted.store(PROMOTED, Ordering::Relaxed);
+    }
+
     /// Clear the logged flag (dropping a log while counts are untrustworthy).
     pub fn unlog(&self) {
         self.counted.fetch_and(!LOGGED, Ordering::AcqRel);
@@ -424,10 +434,8 @@ impl Entry {
 }
 
 /// A table of slots that hold objects: the roots, the weak references, or the handles of a heap.
-#[derive(Default)]
-pub struct RootTable {
-    /// One slot per root
-    slots: SegVec<Entry>,
+pub struct RootTable<M: Memory = Global> {
+    slots: SegVec<Entry, M>,
     /// Slot indexes returned by dropped handles (merged into ready at the next collection)
     returned: Injector<usize>,
     /// Reusable free slot indexes: changed only during collection, read only during a scope
@@ -437,11 +445,31 @@ pub struct RootTable {
 }
 
 // SAFETY: ready changes only during collection (heap held exclusively, no mutators) and is read only during a scope; the rest are atomics / lock-free structures
-unsafe impl Sync for RootTable {}
+unsafe impl<M: Memory + Sync> Sync for RootTable<M> {}
 // SAFETY: as above
-unsafe impl Send for RootTable {}
+unsafe impl<M: Memory + Send> Send for RootTable<M> {}
 
-impl RootTable {
+impl Default for RootTable {
+    fn default() -> Self {
+        Self::over(SegVec::default())
+    }
+}
+
+impl<M: Memory> RootTable<M> {
+    pub fn new_in(memory: M) -> Self {
+        Self::over(SegVec::new_in(memory))
+    }
+
+    /// The table over slots that may be in use already; the empty ones are used again.
+    pub fn over(slots: SegVec<Entry, M>) -> Self {
+        let ready = slots.iter().enumerate().filter(|(_, slot)| slot.load().is_null()).map(|(i, _)| i).collect();
+        Self { slots, returned: Injector::new(), ready: UnsafeCell::new(ready), cursor: AtomicUsize::new(0) }
+    }
+
+    pub fn slots(&self) -> &SegVec<Entry, M> {
+        &self.slots
+    }
+
     /// Take a slot for `header` (only inside one of this heap's scopes).
     pub fn claim(&self, header: *const Header) -> usize {
         // SAFETY: ready does not change during a scope
@@ -594,6 +622,11 @@ impl<'heap, 'scope, T> Handle<'heap, 'scope, T> {
         Self { entry: NonNull::from(entry), _brand: PhantomData }
     }
 
+    /// The table is `delta` bytes further on now.
+    pub(crate) fn shift(&mut self, delta: isize) {
+        self.entry = self.entry.map_addr(|a| core::num::NonZeroUsize::new(a.get().wrapping_add_signed(delta)).expect("inside the heap"));
+    }
+
     /// The entry's current header.
     pub(crate) fn header(self) -> *const Header {
         // SAFETY: entries live as long as the heap, and the brand keeps this handle inside one of its scopes
@@ -673,6 +706,14 @@ impl<'heap, 'scope, T> HandleSlot<'heap, 'scope, T> {
         NonNull::new(self.entry.load(Ordering::Acquire)).map(|entry| Handle { entry, _brand: PhantomData })
     }
 
+    /// As [`Handle::shift`].
+    pub(crate) fn shift(&mut self, delta: isize) {
+        let entry = self.entry.get_mut();
+        if !entry.is_null() {
+            *entry = entry.wrapping_byte_offset(delta);
+        }
+    }
+
     pub fn set(&self, v: Option<Handle<'heap, 'scope, T>>) {
         self.entry.store(Self::raw(v), Ordering::Release);
     }
@@ -691,6 +732,19 @@ pub struct ScopeGlobal<'heap, 'life, B: Brand> {
     table: Arc<RootTable>,
     slot: usize,
     _brand: Branded<'heap, 'life, B>,
+}
+
+impl<B: Brand> ScopeGlobal<'_, '_, B> {
+    /// `header`: a live object of the heap `table` belongs to, of the type `B` names
+    pub(crate) fn new(table: &Arc<RootTable>, header: *const Header) -> Self {
+        Self { table: Arc::clone(table), slot: table.claim(header), _brand: PhantomData }
+    }
+
+    /// The object. `table`: that of the heap it is expected to be in.
+    pub(crate) fn header(&self, table: &Arc<RootTable>) -> *const Header {
+        assert!(Arc::ptr_eq(&self.table, table), "this ScopeGlobal does not belong to this heap");
+        self.table.slot(self.slot).load()
+    }
 }
 
 impl<B: Brand> Drop for ScopeGlobal<'_, '_, B> {
@@ -718,15 +772,12 @@ impl<'heap, 'life> Scope<'heap, 'life> {
         'heap: 'outer,
         'outer: 'life,
     {
-        let table = self.heap().roots().clone();
-        let slot = table.claim(v.header());
-        ScopeGlobal { table, slot, _brand: PhantomData }
+        ScopeGlobal::new(self.heap().roots(), v.header())
     }
 
     /// Bring an object of an enclosing scope (or a [`ScopeGlobal`]) into this one as a direct pointer.
     pub fn scope_in<'s, B: Brand>(&'s self, g: &ScopeGlobal<'heap, '_, B>) -> ScopeLocal<'heap, 's, B::Of<'heap, 's>> {
-        assert!(Arc::ptr_eq(&g.table, self.heap().roots()), "this ScopeGlobal does not belong to this heap");
-        let header = g.table.slot(g.slot).load();
+        let header = g.header(self.heap().roots());
         // SAFETY: the root slot holds an object made with the same B and kept alive by this root
         unsafe { ScopeLocal::from_data(Header::data(header).cast()) }
     }
@@ -791,6 +842,91 @@ impl<'heap> Scope<'heap, '_> {
         // Read barrier: snapshot at the beginning only marks objects strongly reachable at the snapshot; one taken from a weak reference and stored into a black object would be missed
         self.reached(header);
         // SAFETY: non-null slots of the weak table point at live objects (each collection clears the dead before sweeping), of the type B it was created with
+        Some(unsafe { ScopeLocal::from_data(Header::data(header).cast()) })
+    }
+}
+
+/// A pointer to an object of another heap: which heap ([`Heap::id`](crate::Heap::id)), and which object there. A thin pointer ([`ScopeLocal`]) means nothing outside its heap; this one can be kept
+/// anywhere, in objects of other heaps, in other processes and in files, and stays right when the object moves or its heap is mapped somewhere else.
+///
+/// It is only a pointer: two numbers, copied like them. It keeps nothing alive; what the object is kept for has to be known in its own heap (a [`ScopeGlobal`], or an object that holds it).
+/// Make one with [`Scope::fat`], and get the object with [`Scope::thin`] in a scope of the heap it is in.
+#[repr(C)]
+pub struct Fat<B: Brand> {
+    heap: u32,
+    /// The object's entry in the heap's table of handles
+    entry: u32,
+    _brand: PhantomData<fn() -> B>,
+}
+
+impl<B: Brand> Fat<B> {
+    /// The number of the heap the object is in.
+    pub fn heap(self) -> u32 {
+        self.heap
+    }
+}
+
+impl<B: Brand> Clone for Fat<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Brand> Copy for Fat<B> {}
+
+impl<B: Brand> PartialEq for Fat<B> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.heap, self.entry) == (other.heap, other.entry)
+    }
+}
+
+impl<B: Brand> Eq for Fat<B> {}
+
+impl<B: Brand> core::hash::Hash for Fat<B> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        (self.heap, self.entry).hash(state);
+    }
+}
+
+impl<B: Brand> fmt::Debug for Fat<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Fat({}:{})", self.heap, self.entry)
+    }
+}
+
+// SAFETY: two numbers, with no edge into the heap that holds them
+unsafe impl<B: Brand> Trace for Fat<B> {
+    const NO_EDGES: bool = true;
+    const SELF_CONTAINED: bool = true;
+    fn trace(&self, _: &mut crate::Tracer<'_>) {}
+}
+
+impl<'heap> Scope<'heap, '_> {
+    /// A pointer to an object of this heap for use outside it. Each call takes an entry in the heap's table until the object dies, so make one and copy it; two made of the same object are not equal.
+    ///
+    /// # Panics
+    ///
+    /// If more than `u32::MAX` handles and fat pointers are in use.
+    pub fn fat<'s, B: Brand>(&'s self, gc: ScopeLocal<'heap, 's, B::Of<'heap, 's>>) -> Fat<B> {
+        let entry = self.heap().handles().claim(gc.header());
+        Fat { heap: self.heap().id(), entry: u32::try_from(entry).expect("too many handles"), _brand: PhantomData }
+    }
+
+    /// The object a fat pointer means, if it is in this heap and still alive. The entry of a dead object is used again: if the object there now has the type `B` names, that is what is found.
+    pub fn thin<'s, B: Brand>(&'s self, fat: Fat<B>) -> Option<ScopeLocal<'heap, 's, B::Of<'heap, 's>>> {
+        let heap = self.heap();
+        if fat.heap != heap.id() {
+            return None;
+        }
+        let header = heap.handles().slots().get(usize::try_from(fat.entry).ok()?)?.load().cast_const();
+        // SAFETY: entries hold live objects of this heap or nothing
+        let info = unsafe { header.as_ref() }?.info(&heap.pages().types);
+        if !info.is(TypeInfo::of::<B::Of<'heap, 's>>()) {
+            return None;
+        }
+        // As for a weak reference: what is found through no edge may be missed by the marking under way
+        self.reached(header);
+        // SAFETY: a live object of this type
         Some(unsafe { ScopeLocal::from_data(Header::data(header).cast()) })
     }
 }

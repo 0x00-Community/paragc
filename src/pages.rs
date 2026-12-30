@@ -3,15 +3,20 @@ use core::ptr::NonNull;
 #[cfg(all(mapped, not(miri)))]
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::alloc::Layout;
 #[cfg(any(not(mapped), miri))]
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{alloc, dealloc};
+#[cfg(all(mapped, not(miri)))]
+use std::io;
+use std::sync::Arc;
 
 #[cfg(all(mapped, not(miri)))]
 use crossbeam_deque::{Injector, Steal};
 
 use crate::layout::BLOCK;
 #[cfg(all(mapped, not(miri)))]
-use crate::segment::Reservation;
+use crate::segment::Segment;
+use crate::sync::Memory;
 use crate::types::Types;
 
 /// Memory becomes usable by this much at a time (Linux and macOS)
@@ -22,7 +27,10 @@ const CHUNK: usize = PER_WORD * BLOCK;
 const PER_WORD: usize = u64::BITS as usize;
 /// Blocks at the start that hold no objects: room for a description of the heap
 #[cfg(all(mapped, not(miri)))]
-const RESERVED: u64 = 0b11;
+const RESERVED: u64 = (1 << RESERVED_BLOCKS) - 1;
+/// As many as the file of a [`Segment`] needs for its head, in whole [mapping units](Segment)
+#[cfg(all(mapped, not(miri)))]
+pub const RESERVED_BLOCKS: usize = 2;
 /// Runs of at least this many blocks give their memory back when freed; the allocator of the system keeps smaller ones as well, as they are soon used again
 #[cfg(all(mapped, not(miri)))]
 const DISCARD: usize = 64 * 1024 / BLOCK;
@@ -35,13 +43,15 @@ const DISCARD: usize = 64 * 1024 / BLOCK;
 /// Single blocks are pooled. Returned ones go to the warm pool first and keep their memory (the next round probably needs as many blocks, so giving it back and faulting it in again would be wasted);
 /// only when the warm pool is full (cap: see [`Pages::set_warm_cap`]) is it given back to the system and the block goes to the cold pool.
 /// The whole stretch is unmapped when the heap is dropped. Other platforms and Miri use the global allocator.
-#[derive(Default)]
 pub struct Pages {
     pub types: Types,
-    /// Blocks handed out and not given back ([`Pages::held`])
+    /// The number of the heap
+    #[cfg(any(not(mapped), miri))]
+    id: u32,
+    /// Blocks in use ([`Pages::held`])
     held: AtomicUsize,
     #[cfg(all(mapped, not(miri)))]
-    memory: Reservation,
+    memory: Segment,
     /// One bit per block of the stretch: taken (by a pool or a run)
     #[cfg(all(mapped, not(miri)))]
     used: Used,
@@ -66,7 +76,7 @@ pub struct Pages {
 }
 
 impl Pages {
-    /// Blocks handed out ([`Pages::take`]) and not given back yet ([`Pages::give`]).
+    /// Blocks in use, one by one or in runs.
     pub fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed)
     }
@@ -76,6 +86,20 @@ impl Pages {
         let block = self.take_block().unwrap_or_else(|| std::alloc::handle_alloc_error(core::alloc::Layout::new::<[u8; BLOCK]>()));
         self.held.fetch_add(1, Ordering::Relaxed);
         block
+    }
+
+    /// `bytes` bytes for one large object or table, at the start of a run of blocks, with any contents. None when there is no memory for it.
+    pub fn take_run(&self, bytes: usize) -> Option<NonNull<u8>> {
+        let run = self.claim_run(bytes.div_ceil(BLOCK))?;
+        self.held.fetch_add(bytes.div_ceil(BLOCK), Ordering::Relaxed);
+        Some(run)
+    }
+
+    /// SAFETY (caller): `p` comes from [`Pages::take_run`] of this object with the same `bytes`, and is never used again.
+    pub unsafe fn give_run(&self, p: NonNull<u8>, bytes: usize) {
+        self.held.fetch_sub(bytes.div_ceil(BLOCK), Ordering::Relaxed);
+        // SAFETY: see above
+        unsafe { self.free_run(p, bytes.div_ceil(BLOCK)) };
     }
 
     /// SAFETY (caller): `block` comes from [`Pages::take`] of this object and is never used again.
@@ -93,7 +117,7 @@ struct Used(Box<[AtomicU64]>);
 impl Default for Used {
     fn default() -> Self {
         // SAFETY: all zeros is a valid AtomicU64
-        let words: Box<[AtomicU64]> = unsafe { Box::new_zeroed_slice(Reservation::MOST / CHUNK).assume_init() };
+        let words: Box<[AtomicU64]> = unsafe { Box::new_zeroed_slice(Segment::MOST / CHUNK).assume_init() };
         words[0].store(RESERVED, Ordering::Relaxed);
         Self(words)
     }
@@ -165,6 +189,53 @@ impl Used {
 
 #[cfg(all(mapped, not(miri)))]
 impl Pages {
+    /// A new heap's, in `memory`.
+    pub fn new(memory: Segment) -> Self {
+        Self { types: Types::default(), held: AtomicUsize::new(0), memory, used: Used::default(), grown: AtomicUsize::new(0), first_free: AtomicUsize::new(0), free: Injector::new(), warm: Injector::new(), warm_len: AtomicUsize::new(0), warm_cap: AtomicUsize::new(0) }
+    }
+
+    /// In memory of its own.
+    pub fn anonymous(id: u32) -> Self {
+        Self::new(Segment::anonymous(id).unwrap_or_else(|_| std::alloc::handle_alloc_error(Layout::new::<[u8; BLOCK]>())))
+    }
+
+    /// The memory has a heap in it already, whose `runs` of blocks (the first, and how many) are in use, all before block `end`; `held` of the blocks are objects'. False when two of them overlap or one is somewhere else.
+    pub fn occupy(&mut self, runs: impl IntoIterator<Item = (usize, usize)>, held: usize, end: usize) -> io::Result<bool> {
+        let chunks = end.div_ceil(PER_WORD);
+        if chunks * CHUNK > self.memory.size() {
+            return Ok(false);
+        }
+        self.memory.commit(end * BLOCK, chunks * CHUNK - end * BLOCK)?;
+        *self.grown.get_mut() = chunks;
+        for (first, n) in runs {
+            if n == 0 || first.checked_add(n).is_none_or(|to| to > end) {
+                return Ok(false);
+            }
+            for i in first..first + n {
+                let word = self.used.0[i / PER_WORD].get_mut();
+                if *word & 1 << (i % PER_WORD) != 0 {
+                    return Ok(false);
+                }
+                *word |= 1 << (i % PER_WORD);
+            }
+        }
+        *self.held.get_mut() = held;
+        Ok(true)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.memory.id()
+    }
+
+    pub fn memory(&self) -> &Segment {
+        &self.memory
+    }
+
+    /// The number of the block at `p`.
+    pub fn index(&self, p: NonNull<u8>) -> usize {
+        (p.addr().get() - self.memory.base().addr().get()) / BLOCK
+    }
+
     fn steal(pool: &Injector<usize>) -> Option<NonNull<u8>> {
         loop {
             match pool.steal() {
@@ -175,7 +246,7 @@ impl Pages {
         }
     }
 
-    fn block(&self, i: usize) -> NonNull<u8> {
+    pub fn block(&self, i: usize) -> NonNull<u8> {
         // SAFETY: block i lies in the stretch
         unsafe { self.memory.base().add(i * BLOCK) }
     }
@@ -258,9 +329,7 @@ impl Pages {
         }
     }
 
-    /// `bytes` bytes for one large object or table, at the start of a run of blocks, with any contents. None when there is no memory for it.
-    pub fn take_run(&self, bytes: usize) -> Option<NonNull<u8>> {
-        let n = bytes.div_ceil(BLOCK);
+    fn claim_run(&self, n: usize) -> Option<NonNull<u8>> {
         let p = self.block(self.claim(n)?);
         if n >= DISCARD {
             self.memory.reuse(p, n * BLOCK);
@@ -268,14 +337,12 @@ impl Pages {
         Some(p)
     }
 
-    /// SAFETY (caller): `p` comes from [`Pages::take_run`] of this object with the same `bytes`, and is never used again.
-    pub unsafe fn give_run(&self, p: NonNull<u8>, bytes: usize) {
-        let n = bytes.div_ceil(BLOCK);
+    unsafe fn free_run(&self, p: NonNull<u8>, n: usize) {
         if n >= DISCARD {
-            // SAFETY: see above
+            // SAFETY: from claim_run, and not used any more
             unsafe { self.memory.discard(p, n * BLOCK) };
         }
-        let first = (p.addr().get() - self.memory.base().addr().get()) / BLOCK;
+        let first = self.index(p);
         self.used.free(first, n);
         self.first_free.fetch_min(first / PER_WORD, Ordering::Relaxed);
     }
@@ -296,25 +363,50 @@ impl Pages {
         Layout::from_size_align(bytes, BLOCK).expect("an object is far smaller than the address space")
     }
 
+    pub fn anonymous(id: u32) -> Self {
+        Self { types: Types::default(), id, held: AtomicUsize::new(0) }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     fn take_block(&self) -> Option<NonNull<u8>> {
-        self.take_run(BLOCK)
+        self.claim_run(1)
     }
 
     unsafe fn give_block(&self, p: NonNull<u8>) {
         // SAFETY: from take_block
-        unsafe { self.give_run(p, BLOCK) };
+        unsafe { self.free_run(p, 1) };
     }
 
     pub fn set_warm_cap(&self, _: usize) {}
 
-    pub fn take_run(&self, bytes: usize) -> Option<NonNull<u8>> {
+    fn claim_run(&self, n: usize) -> Option<NonNull<u8>> {
         // SAFETY: the size is not zero
-        NonNull::new(unsafe { alloc(Self::layout(bytes)) })
+        NonNull::new(unsafe { alloc(Self::layout(n * BLOCK)) })
     }
 
-    pub unsafe fn give_run(&self, p: NonNull<u8>, bytes: usize) {
-        // SAFETY: from take_run, with the same layout
-        unsafe { dealloc(p.as_ptr(), Self::layout(bytes)) };
+    unsafe fn free_run(&self, p: NonNull<u8>, n: usize) {
+        // SAFETY: from claim_run, with the same layout
+        unsafe { dealloc(p.as_ptr(), Self::layout(n * BLOCK)) };
+    }
+}
+
+/// Tables that objects point into are in the heap's memory.
+impl Memory for Arc<Pages> {
+    /// A block of the cells of [`crate::handle::RootTable`]: a flag and a pointer
+    const FIRST: usize = BLOCK / (2 * size_of::<usize>());
+    const WHOLESALE: bool = cfg!(all(mapped, not(miri)));
+
+    fn take(&self, layout: Layout) -> NonNull<u8> {
+        // Not among the blocks held: what the collector needs for itself is not what the program takes
+        self.claim_run(layout.size().div_ceil(BLOCK)).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+
+    unsafe fn give(&self, p: NonNull<u8>, layout: Layout) {
+        // SAFETY: see the trait
+        unsafe { self.free_run(p, layout.size().div_ceil(BLOCK)) };
     }
 }
 

@@ -1,4 +1,4 @@
-//! `#[derive(Trace)]`: traces (`trace`) and relocates (`relocate`, rewriting edges during evacuating collections) field by field; `NO_EDGES` is the AND over all fields.
+//! `#[derive(Trace)]`: traces (`trace`) and relocates (`relocate`, rewriting edges during evacuating collections) field by field; `NO_EDGES` and `SELF_CONTAINED` are the AND over all fields.
 //!
 //! By default it also checks that the type does not implement `Drop` (finalization order is unspecified, so `Drop` could touch an already finalized object);
 //! when you really need one, write `#[trace(unsafe_drop)]` and guarantee that `Drop` touches no `ScopeLocal`.
@@ -75,6 +75,24 @@ impl Derive {
         }
     }
 
+    /// The definition as text, without the attributes that do not change what the type looks like.
+    fn definition(&self) -> String {
+        let mut input = self.input.clone();
+        input.attrs.retain(|a| a.path().is_ident("repr"));
+        let fields = match &mut input.data {
+            Data::Struct(s) => s.fields.iter_mut().collect(),
+            Data::Enum(e) => {
+                e.variants.iter_mut().for_each(|v| v.attrs.clear());
+                e.variants.iter_mut().flat_map(|v| v.fields.iter_mut()).collect()
+            }
+            Data::Union(_) => Vec::new(),
+        };
+        for f in fields {
+            f.attrs.clear();
+        }
+        quote!(#input).to_string()
+    }
+
     fn expand(&self) -> syn::Result<Tokens> {
         let name = &self.input.ident;
         let mut generics = self.input.generics.clone();
@@ -86,6 +104,7 @@ impl Derive {
         let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
         let (arms, types) = self.arms_and_types()?;
+        let definition = self.definition();
         let trace_arms = arms.iter().map(|Arm { pattern, bindings }| quote!(#pattern => { #(::paragc::Trace::trace(#bindings, __t);)* }));
         let relocate_arms = arms.iter().map(|Arm { pattern, bindings }| quote!(#pattern => { #(::paragc::Trace::relocate(#bindings, __t);)* }));
         let no_drop = if self.unsafe_drop()? {
@@ -105,6 +124,14 @@ impl Derive {
             // SAFETY: traces field by field
             unsafe impl #impl_generics ::paragc::Trace for #name #ty_generics #where_clause {
                 const NO_EDGES: bool = true #(&& <#types as ::paragc::Trace>::NO_EDGES)*;
+                const SELF_CONTAINED: bool = true #(&& <#types as ::paragc::Trace>::SELF_CONTAINED)*;
+
+                fn describe(__d: &mut ::paragc::Description) {
+                    if <Self as ::paragc::Trace>::SELF_CONTAINED {
+                        __d.text(#definition);
+                        #(__d.field::<#types>();)*
+                    }
+                }
 
                 #[allow(unused_variables)]
                 fn trace(&self, __t: &mut ::paragc::Tracer<'_>) {

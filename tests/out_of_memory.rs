@@ -48,7 +48,7 @@ fn collector_threads() -> usize {
 fn threads_are_refused() {
     const MOST: usize = 16;
     const LISTS: usize = 400;
-    const LINKS: usize = 10_000;
+    const LINKS: usize = 13_000;
     const STACKS: u64 = 24 << 20;
     let limit = |bytes| {
         let room = libc::rlimit { rlim_cur: bytes, rlim_max: ROOM };

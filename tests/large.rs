@@ -82,7 +82,7 @@ fn objects_past_128_mib_are_large_objects_of_their_own() {
             s.global::<TextB>(gc)
         });
         let held = heap.used() - used;
-        assert!((tail..tail + 4096).contains(&held), "the heap holds the object once, rounded at most to a line: {held}");
+        assert!((tail..tail + 64 * 1024).contains(&held), "the heap holds the object once, in whole blocks: {held}");
         heap.collect();
         heap.scope(|s| {
             let gc = s.scope_in(&kept);

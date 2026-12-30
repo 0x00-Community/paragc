@@ -19,6 +19,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::{Backoff, CachePadded};
@@ -28,7 +29,7 @@ use crate::handle::{RawSlot, RootTable};
 use crate::layout::{Block, Claim, Header, SOLO_BUDGET};
 use crate::pages::Pages;
 use crate::sync::{PerWorker, SegVec, Team};
-use crate::types::Types;
+use crate::types::{Description, Types};
 use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 
 /// A type that can live in the heap. Generate it with `#[derive(Trace)]`; do not write it by hand.
@@ -39,12 +40,18 @@ use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
 /// # Safety
 /// `trace` must call [`Tracer::edge`] once for every directly held `ScopeLocal` / `Slot` (or call `trace` on the field); a missed one is a dangling pointer;
 /// `relocate` likewise calls [`Tracer::relocate`] once per edge (or `relocate` on the field), and the collector rewrites moved objects to their new address.
-/// `NO_EDGES` may be true only when the type really holds no `ScopeLocal`.
+/// `NO_EDGES` may be true only when the type really holds no `ScopeLocal`, and `SELF_CONTAINED` only when it is as described there.
 ///
 /// Neither may panic. A heap that is marked when one does is left half marked, and can only be dropped after that: collecting it or opening a scope panics.
 pub unsafe trait Trace: Send + Sync {
     /// The type holds no `ScopeLocal`: the collector need not trace it after marking
     const NO_EDGES: bool = false;
+    /// Everything it consists of is in the object itself or behind edges to objects of the same heap: no `Box`, `String` or `Arc`, no address of anything else. Only heaps with nothing but such objects can
+    /// be written to a file ([`crate::Heap::dump`]). Data of varying length goes behind the object instead ([`crate::Scope::alloc_tail`]). Then `describe` has to say what the type looks like
+    const SELF_CONTAINED: bool = false;
+
+    /// Says what the type looks like and what its edges lead to, for heaps in files. Two types that are laid out differently must not say the same; the name, size and alignment are known already.
+    fn describe(_: &mut Description) {}
 
     fn trace(&self, t: &mut Tracer<'_>);
 
@@ -208,6 +215,8 @@ pub enum Mode<'t> {
     Release(&'t mut Vec<usize>),
     /// Notes the target's header; nothing in the heap changes ([`crate::Heap::snapshot`])
     List(&'t mut Vec<*const Header>),
+    /// The whole heap is mapped this many bytes further on than when it was written: rewrites the edge, and does not look at the target, whose own turn comes
+    Shift(isize),
 }
 
 impl<'t> Mode<'t> {
@@ -320,6 +329,9 @@ impl Tracer<'_> {
             return Key::Alive(None);
         }
         let Some(data) = data else { return Key::Alive(None) };
+        if let Mode::Shift(delta) = self.mode {
+            return Key::Alive(NonNull::new(data.as_ptr().wrapping_byte_offset(delta)));
+        }
         let header = Header::of(data.as_ptr());
         let now = match self.round.ephemeral {
             // An ordinary edge; a read-only trace never moves (no evacuation in those collections, and a key marked in place stays where it is)
@@ -348,7 +360,7 @@ impl<'t> Tracer<'t> {
 
     /// Objects are visited through `Trace::relocate` instead of `trace`.
     pub(crate) fn relocating(&self) -> bool {
-        matches!(self.mode, Mode::Move(_))
+        matches!(self.mode, Mode::Move(_) | Mode::Shift(_))
     }
 
     fn inc(&self, header: *const Header) {
@@ -375,7 +387,7 @@ impl<'t> Tracer<'t> {
                 holds.extend(raw.current());
                 return;
             }
-            Mode::Mark | Mode::Move(_) => {}
+            Mode::Mark | Mode::Move(_) | Mode::Shift(_) => {}
         }
         if self.round.count.is_some() {
             let (cur, _) = raw.recount();
@@ -401,6 +413,10 @@ impl<'t> Tracer<'t> {
 
     /// A slot, rewritable (evacuating collections): rewritten to the new address if moved; when counting, counts the new value and increments it.
     fn raw_mut(&mut self, raw: &RawSlot, no_edges: bool) {
+        if let Mode::Shift(delta) = self.mode {
+            raw.shift(delta);
+            return;
+        }
         if let Some(old) = raw.current() {
             let new = self.forward(old, no_edges);
             if !core::ptr::eq(old, new) {
@@ -423,6 +439,9 @@ impl<'t> Tracer<'t> {
 
     /// Mark an object, moving it if it is in an evacuation candidate block; return its current header.
     fn forward(&mut self, header: *const Header, no_edges: bool) -> *const Header {
+        if let Mode::Shift(delta) = self.mode {
+            return header.wrapping_byte_offset(delta);
+        }
         // SAFETY: header comes from this heap's ScopeLocal / roots, the object is alive
         let h = unsafe { &*header };
         // Objects already marked in place this round are not moved (young objects pointed to directly from old objects are marked in place first during young evacuation)
@@ -488,6 +507,12 @@ impl<'t> Tracer<'t> {
 
 // SAFETY: a ScopeLocal is itself an edge
 unsafe impl<T: Trace> Trace for ScopeLocal<'_, '_, T> {
+    const SELF_CONTAINED: bool = true;
+
+    fn describe(d: &mut Description) {
+        d.edge::<T>();
+    }
+
     fn trace(&self, t: &mut Tracer<'_>) {
         t.edge(*self);
     }
@@ -499,6 +524,12 @@ unsafe impl<T: Trace> Trace for ScopeLocal<'_, '_, T> {
 
 // SAFETY: the value in the slot is an edge
 unsafe impl<T: Trace> Trace for Slot<'_, '_, T> {
+    const SELF_CONTAINED: bool = true;
+
+    fn describe(d: &mut Description) {
+        d.edge::<T>();
+    }
+
     fn trace(&self, t: &mut Tracer<'_>) {
         t.raw(self.raw_slot(), T::NO_EDGES);
     }
@@ -510,6 +541,8 @@ unsafe impl<T: Trace> Trace for Slot<'_, '_, T> {
 
 // SAFETY: the pointer in the word (if any) is an edge; the target type is unknown, so it is treated as having edges
 unsafe impl Trace for WordSlot<'_, '_> {
+    const SELF_CONTAINED: bool = true;
+
     fn trace(&self, t: &mut Tracer<'_>) {
         t.raw(self.raw_slot(), false);
     }
@@ -521,17 +554,33 @@ unsafe impl Trace for WordSlot<'_, '_> {
 
 // SAFETY: the handle's target is an edge; the handle itself never changes
 unsafe impl<T: Trace> Trace for Handle<'_, '_, T> {
+    const SELF_CONTAINED: bool = true;
+
+    fn describe(d: &mut Description) {
+        d.edge::<T>();
+    }
+
     fn trace(&self, t: &mut Tracer<'_>) {
         t.handle(self.header(), T::NO_EDGES);
     }
 
     fn relocate(&mut self, t: &mut Tracer<'_>) {
-        self.trace(t);
+        if let Mode::Shift(delta) = t.mode {
+            self.shift(delta);
+        } else {
+            self.trace(t);
+        }
     }
 }
 
 // SAFETY: the handle in the slot (if any) is an edge
 unsafe impl<T: Trace> Trace for HandleSlot<'_, '_, T> {
+    const SELF_CONTAINED: bool = true;
+
+    fn describe(d: &mut Description) {
+        d.edge::<T>();
+    }
+
     fn trace(&self, t: &mut Tracer<'_>) {
         if let Some(h) = self.get() {
             h.trace(t);
@@ -539,22 +588,30 @@ unsafe impl<T: Trace> Trace for HandleSlot<'_, '_, T> {
     }
 
     fn relocate(&mut self, t: &mut Tracer<'_>) {
-        self.trace(t);
+        if let Mode::Shift(delta) = t.mode {
+            self.shift(delta);
+        } else {
+            self.trace(t);
+        }
     }
 }
 
 /// Types without `ScopeLocal`: nothing to trace.
 macro_rules! leaf {
-    ($($ty:ty),* $(,)?) => {$(
+    ($contained:literal: $($ty:ty),* $(,)?) => {$(
         // SAFETY: no ScopeLocal
         unsafe impl Trace for $ty {
             const NO_EDGES: bool = true;
+            const SELF_CONTAINED: bool = $contained;
             fn trace(&self, _: &mut Tracer<'_>) {}
         }
     )*};
 }
 
+leaf!(false: String, str);
+
 leaf!(
+    true:
     (),
     bool,
     char,
@@ -572,8 +629,6 @@ leaf!(
     isize,
     f32,
     f64,
-    String,
-    str,
     Duration,
     NonZeroU8,
     NonZeroU16,
@@ -601,15 +656,24 @@ leaf!(
 // SAFETY: no value
 unsafe impl<T: ?Sized + Send + Sync> Trace for PhantomData<T> {
     const NO_EDGES: bool = true;
+    const SELF_CONTAINED: bool = true;
     fn trace(&self, _: &mut Tracer<'_>) {}
 }
 
-/// Containers traced element by element: `$ty` uses `T` as the element type, and `$iter` turns `&self` into an iterator over the elements.
+/// Containers traced element by element: `$ty` uses `T` as the element type, `in` ones have the elements in themselves and `out` ones elsewhere, and `$iter` turns `&self` into an iterator over the elements.
 macro_rules! each {
-    ($([$($gen:tt)*] $ty:ty => |$s:ident| $iter:expr, |$m:ident| $iter_mut:expr;)*) => {$(
+    (@in $d:ident) => {
+        const SELF_CONTAINED: bool = T::SELF_CONTAINED;
+        fn describe($d: &mut Description) {
+            $d.field::<T>();
+        }
+    };
+    (@out $d:ident) => {};
+    ($($at:tt [$($gen:tt)*] $ty:ty => |$s:ident| $iter:expr, |$m:ident| $iter_mut:expr;)*) => {$(
         // SAFETY: traces every element
         unsafe impl<$($gen)*> Trace for $ty {
             const NO_EDGES: bool = T::NO_EDGES;
+            each!(@$at d);
             fn trace(&self, t: &mut Tracer<'_>) {
                 if !Self::NO_EDGES {
                     let $s = self;
@@ -631,14 +695,14 @@ macro_rules! each {
 }
 
 each! {
-    [T: Trace] Option<T> => |s| s, |m| m;
-    [T: Trace + ?Sized] Box<T> => |s| core::iter::once(&**s), |m| core::iter::once(&mut **m);
-    [T: Trace] [T] => |s| s, |m| m;
-    [T: Trace, const N: usize] [T; N] => |s| s, |m| m;
-    [T: Trace] Vec<T> => |s| s, |m| m;
-    [T: Trace] VecDeque<T> => |s| s, |m| m;
-    [K: Send + Sync, T: Trace] BTreeMap<K, T> => |s| s.values(), |m| m.values_mut();
-    [K: Send + Sync, T: Trace, H: Send + Sync] HashMap<K, T, H> => |s| s.values(), |m| m.values_mut();
+    in [T: Trace] Option<T> => |s| s, |m| m;
+    out [T: Trace + ?Sized] Box<T> => |s| core::iter::once(&**s), |m| core::iter::once(&mut **m);
+    out [T: Trace] [T] => |s| s, |m| m;
+    in [T: Trace, const N: usize] [T; N] => |s| s, |m| m;
+    out [T: Trace] Vec<T> => |s| s, |m| m;
+    out [T: Trace] VecDeque<T> => |s| s, |m| m;
+    out [K: Send + Sync, T: Trace] BTreeMap<K, T> => |s| s.values(), |m| m.values_mut();
+    out [K: Send + Sync, T: Trace, H: Send + Sync] HashMap<K, T, H> => |s| s.values(), |m| m.values_mut();
 }
 
 /// Tuples: traced field by field.
@@ -647,6 +711,10 @@ macro_rules! tuple {
         // SAFETY: traces every field
         unsafe impl<$($name: Trace),+> Trace for ($($name,)+) {
             const NO_EDGES: bool = $($name::NO_EDGES)&&+;
+            const SELF_CONTAINED: bool = $($name::SELF_CONTAINED)&&+;
+            fn describe(d: &mut Description) {
+                $(d.field::<$name>();)+
+            }
             #[allow(non_snake_case)]
             fn trace(&self, t: &mut Tracer<'_>) {
                 let ($($name,)+) = self;
@@ -801,7 +869,7 @@ pub struct Marking<'g> {
     /// Young evacuation ([`crate::YoungEvacuation::Full`]): worker 0 rewrites these remembered slots to the moved addresses
     slots: &'g [usize],
     /// Young evacuation: worker 0 moves the objects of these handle entries like roots (the entries themselves are rewritten after marking)
-    handles: Option<&'g RootTable>,
+    handles: Option<&'g RootTable<Arc<Pages>>>,
     /// Pending ephemeron entries handed back by each worker id at the end of a round
     pending: PerWorker<Vec<Pending>>,
 }
@@ -831,7 +899,7 @@ impl<'g> Marking<'g> {
     }
 
     /// Young evacuation: every entry of the handle table acts as a root and its object may move.
-    pub fn relocating_handles(mut self, handles: &'g RootTable) -> Self {
+    pub fn relocating_handles(mut self, handles: &'g RootTable<Arc<Pages>>) -> Self {
         self.handles = Some(handles);
         self
     }

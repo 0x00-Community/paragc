@@ -123,6 +123,12 @@ impl Sweeper {
         self.live.load(Ordering::Relaxed)
     }
 
+    /// As after a sweep that found `live` bytes.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn resume(&mut self, live: usize) {
+        *self.live.get_mut() = live;
+    }
+
     /// Items not yet swept (to estimate the number of collector threads).
     pub fn unfinished(&self) -> usize {
         self.unfinished.load(Ordering::Relaxed)

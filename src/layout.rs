@@ -132,8 +132,7 @@ pub enum Claim {
 impl Header {
     /// `mark`: the initial mark epoch. `bytes` is at most [`MAX_OBJECT`] (allocation checks it before taking any memory), and for a large object a whole number of lines ([`Header::large_bytes`]).
     pub fn new<T: Trace>(types: &Types, bytes: usize, large: bool, mark: u32) -> Self {
-        let info = TypeInfo::of::<T>();
-        let what = u64::from(types.number(info)) | if info.drop.is_some() { FINALIZE } else { 0 };
+        let what = Self::what(types, TypeInfo::of::<T>());
         let unit = Self::unit(large);
         debug_assert!(bytes <= MAX_OBJECT && bytes.is_multiple_of(unit) && (large || bytes <= LARGE), "allocation checks and rounds the size first");
         #[expect(clippy::cast_possible_truncation, reason = "at most SIZE_MASK units")]
@@ -303,6 +302,24 @@ impl Header {
         core::ptr::with_exposed_provenance(self.what.load(Ordering::Relaxed) as usize)
     }
 
+    /// Give the object the number that `info`, its type, has in `types`. SAFETY (caller): not moved, and nobody else uses the heap.
+    #[cfg(all(mapped, not(miri)))]
+    pub unsafe fn renumber(&self, types: &Types, info: &'static TypeInfo) {
+        self.what.store(Self::what(types, info), Ordering::Relaxed);
+    }
+
+    fn what(types: &Types, info: &'static TypeInfo) -> u64 {
+        u64::from(types.number(info)) | if info.drop.is_some() { FINALIZE } else { 0 }
+    }
+
+    /// The number of the object's type. Not for moved objects.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn number(&self) -> u32 {
+        #[expect(clippy::cast_possible_truncation, reason = "the number is the low half")]
+        let number = self.what.load(Ordering::Relaxed) as u32;
+        number
+    }
+
     /// Visit the object's data (trace or relocate). SAFETY (caller): the object is alive, of the heap `types` belongs to; when relocating the caller holds it exclusively.
     pub unsafe fn visit(this: *const Self, types: &Types, t: &mut Tracer<'_>) {
         // SAFETY: see above; the function was generated for the object's own type
@@ -411,18 +428,12 @@ impl Block {
             line.store(0, Ordering::Relaxed);
         }
         let mut live = 0;
-        for (w, word) in meta.starts.iter().enumerate() {
-            let mut bits = word.load(Ordering::Relaxed);
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let p = self.base().wrapping_add((w * BITS + bit) * GRANULE);
-                // SAFETY: the places marked in the start bitmap hold objects not yet finalized
-                let h = unsafe { &*p.cast::<Header>() };
-                if h.is_marked(epoch) {
-                    self.mark_lines(p, h.bytes(), epoch);
-                    live += h.bytes();
-                }
+        for p in self.objects() {
+            // SAFETY: the places marked in the start bitmap hold objects not yet finalized
+            let h = unsafe { &*p };
+            if h.is_marked(epoch) {
+                self.mark_lines(p.cast(), h.bytes(), epoch);
+                live += h.bytes();
             }
         }
         if reused {
@@ -430,6 +441,37 @@ impl Block {
         }
         meta.live.store(u32::try_from(live).unwrap_or(REUSED - 1), Ordering::Relaxed);
         meta.lines[Self::FIRST_LINE..].iter().any(|l| l.load(Ordering::Relaxed) != epoch)
+    }
+
+    /// Where objects begin, as the start bitmap has it.
+    pub fn objects(self) -> impl Iterator<Item = *const Header> {
+        (0..GRANULES / BITS).flat_map(move |w| {
+            let bits = self.meta().starts[w].load(Ordering::Relaxed);
+            core::iter::successors(Some(bits), |bits| Some(bits & bits.wrapping_sub(1))).take_while(|&bits| bits != 0).map(move |bits| self.base().wrapping_add((w * BITS + bits.trailing_zeros() as usize) * GRANULE).cast::<Header>().cast_const())
+        })
+    }
+
+    /// The parts that hold something after a collection with `epoch`: the metadata, then each run of lines in use.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn parts(self, epoch: u32) -> Vec<(NonNull<u8>, usize)> {
+        let used = |i: usize| i < Self::FIRST_LINE || self.meta().lines[i].load(Ordering::Relaxed) == epoch;
+        let mut parts = Vec::new();
+        let mut from = 0;
+        while let Some(start) = (from..LINES).find(|&i| used(i)) {
+            from = (start..LINES).find(|&i| !used(i)).unwrap_or(LINES);
+            parts.push((NonNull::new(self.line(start)).expect("a block is somewhere"), (from - start) * LINE));
+        }
+        parts
+    }
+
+    /// The block at `p` as it was saved right after a collection with `epoch`: on no queue, and whether it has free lines.
+    /// SAFETY (caller): a block saved in this memory, which nobody uses yet.
+    #[cfg(all(mapped, not(miri)))]
+    pub unsafe fn restore(p: NonNull<u8>, epoch: u32) -> (Self, bool) {
+        let block = Self(p.cast());
+        block.unlist();
+        block.meta().evacuate.store(false, Ordering::Relaxed);
+        (block, block.hole(Self::FIRST_LINE, epoch).is_some())
     }
 
     pub fn set_evacuate(self) {

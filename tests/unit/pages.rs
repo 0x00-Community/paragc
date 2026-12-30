@@ -26,7 +26,7 @@ fn taken(pages: &Pages) -> u32 {
 
 #[test]
 fn freed_runs_are_used_again() {
-    let pages = Pages::default();
+    let pages = Pages::anonymous(0);
     let sizes = [1, 2, 63, 64, 65, 200, 3];
     let mut places = Vec::new();
     for round in 0..3 {
@@ -54,7 +54,7 @@ fn freed_runs_are_used_again() {
 fn threads_never_get_the_same_block() {
     const THREADS: usize = 8;
     const EACH: usize = 400;
-    let pages = Pages::default();
+    let pages = Pages::anonymous(0);
     let all: Vec<Vec<(usize, usize)>> = std::thread::scope(|s| {
         let work = |t: usize| {
             let pages = &pages;
@@ -92,7 +92,7 @@ fn threads_never_get_the_same_block() {
 /// With no whole chunk left single blocks are handed out, and only those that are free: not the rest of the word they are in.
 #[test]
 fn the_last_blocks_are_not_handed_out_twice() {
-    let pages = Pages::default();
+    let pages = Pages::anonymous(0);
     let words = pages.memory.size() / CHUNK;
     // Everything but the first block of the last word
     let last = (words - 1) * PER_WORD;
@@ -108,7 +108,7 @@ fn the_last_blocks_are_not_handed_out_twice() {
 
 #[test]
 fn a_run_longer_than_the_stretch_is_refused() {
-    let pages = Pages::default();
+    let pages = Pages::anonymous(0);
     assert!(pages.take_run(pages.memory.size() + 1).is_none());
     assert!(pages.take_run(pages.memory.size()).is_none(), "the start is reserved");
     assert_eq!(pages.grown.load(Ordering::Relaxed), 0, "nothing was taken for it");

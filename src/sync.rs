@@ -10,10 +10,11 @@
 use core::any::Any;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
+use core::mem::{MaybeUninit, needs_drop};
 use core::num::NonZeroUsize;
-use core::ptr::null_mut;
+use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+use std::alloc::Layout;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
@@ -361,45 +362,105 @@ impl Drop for Panics {
     }
 }
 
-/// Capacity of the first segment (a power of two); each later segment doubles
-const FIRST: usize = 32;
-/// Segment limit: the capacities together cover all of usize
-const SEGMENTS: usize = usize::BITS as usize - FIRST.trailing_zeros() as usize;
+/// Where the segments of a [`SegVec`] come from.
+pub trait Memory {
+    /// Capacity of the first segment (a power of two); each later segment doubles
+    const FIRST: usize;
+    /// Everything taken goes at once with the memory itself, so nothing need be given back before
+    const WHOLESALE: bool;
+
+    /// Memory with any contents, aligned for a word.
+    fn take(&self, layout: Layout) -> NonNull<u8>;
+
+    /// SAFETY (caller): `p` comes from `take` of this memory with the same layout, and is never used again.
+    unsafe fn give(&self, p: NonNull<u8>, layout: Layout);
+}
+
+/// The program's allocator.
+#[derive(Default)]
+pub struct Global;
+
+impl Memory for Global {
+    const FIRST: usize = 32;
+    const WHOLESALE: bool = false;
+
+    fn take(&self, layout: Layout) -> NonNull<u8> {
+        // SAFETY: segments are not empty
+        NonNull::new(unsafe { std::alloc::alloc(layout) }).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+    }
+
+    unsafe fn give(&self, p: NonNull<u8>, layout: Layout) {
+        // SAFETY: see the trait
+        unsafe { std::alloc::dealloc(p.as_ptr(), layout) };
+    }
+}
+
+/// Segment limit: with the capacities doubling, more than there can be cells
+const SEGMENTS: usize = usize::BITS as usize - 5;
 
 /// A cell: `ready` is set only after the value is written; readers only accept ready cells.
+#[repr(C)]
 struct Cell<T> {
     ready: AtomicBool,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
 /// An append-only segmented vector: segments never move once allocated, so element addresses are stable and `push` can run alongside reads without locks.
-pub struct SegVec<T> {
+pub struct SegVec<T, M: Memory = Global> {
+    memory: M,
     segments: [AtomicPtr<Cell<T>>; SEGMENTS],
     /// Cells handed out (including ones not yet written)
     len: AtomicUsize,
 }
 
 // SAFETY: a cell becomes visible to others only once written (ready's Release / Acquire); after that only &T is given out
-unsafe impl<T: Send + Sync> Sync for SegVec<T> {}
+unsafe impl<T: Send + Sync, M: Memory + Sync> Sync for SegVec<T, M> {}
 // SAFETY: the elements move with the container
-unsafe impl<T: Send> Send for SegVec<T> {}
+unsafe impl<T: Send, M: Memory + Send> Send for SegVec<T, M> {}
 
-impl<T> Default for SegVec<T> {
+impl<T, M: Memory + Default> Default for SegVec<T, M> {
     fn default() -> Self {
-        Self { segments: core::array::from_fn(|_| AtomicPtr::new(null_mut())), len: AtomicUsize::new(0) }
+        Self::new_in(M::default())
     }
 }
 
-impl<T> SegVec<T> {
+impl<T, M: Memory> SegVec<T, M> {
+    pub fn new_in(memory: M) -> Self {
+        Self { memory, segments: core::array::from_fn(|_| AtomicPtr::new(null_mut())), len: AtomicUsize::new(0) }
+    }
+
+    /// Put together again from what [`SegVec::segments`] and [`SegVec::len`] gave.
+    /// SAFETY (caller): these are its segments, in `memory`, holding `len` elements that were written.
+    #[cfg(all(mapped, not(miri)))]
+    pub unsafe fn restore(memory: M, segments: impl IntoIterator<Item = NonNull<u8>>, len: usize) -> Self {
+        let mut vec = Self::new_in(memory);
+        for (place, segment) in vec.segments.iter_mut().zip(segments) {
+            *place.get_mut() = segment.as_ptr().cast();
+        }
+        *vec.len.get_mut() = len;
+        vec
+    }
+
+    /// Where its segments are, and the bytes of each.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn segments(&self) -> impl Iterator<Item = (NonNull<u8>, usize)> {
+        self.segments.iter().enumerate().map_while(|(k, segment)| Some((NonNull::new(segment.load(Ordering::Acquire))?.cast(), Self::layout(k).size())))
+    }
+
     /// Capacity of segment `k`.
     fn capacity(k: usize) -> usize {
-        FIRST << k
+        M::FIRST << k
+    }
+
+    /// The memory of segment `k`.
+    pub fn layout(k: usize) -> Layout {
+        Layout::array::<Cell<T>>(Self::capacity(k)).expect("far less than the address space")
     }
 
     /// Index → (segment, index within the segment).
     fn locate(i: usize) -> (usize, usize) {
-        let j = i + FIRST;
-        let k = (usize::BITS - 1 - j.leading_zeros()) as usize - FIRST.trailing_zeros() as usize;
+        let j = i + M::FIRST;
+        let k = (usize::BITS - 1 - j.leading_zeros()) as usize - M::FIRST.trailing_zeros() as usize;
         (k, j - Self::capacity(k))
     }
 
@@ -409,13 +470,17 @@ impl<T> SegVec<T> {
         if !seg.is_null() {
             return seg;
         }
-        let fresh: Box<[Cell<T>]> = (0..Self::capacity(k)).map(|_| Cell { ready: AtomicBool::new(false), value: UnsafeCell::new(MaybeUninit::uninit()) }).collect();
-        let fresh = Box::into_raw(fresh).cast::<Cell<T>>();
+        let memory = self.memory.take(Self::layout(k));
+        let fresh = memory.cast::<Cell<T>>().as_ptr();
+        for i in 0..Self::capacity(k) {
+            // SAFETY: just taken, with room for that many cells
+            unsafe { fresh.add(i).write(Cell { ready: AtomicBool::new(false), value: UnsafeCell::new(MaybeUninit::uninit()) }) };
+        }
         match self.segments[k].compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => fresh,
             Err(won) => {
-                // SAFETY: just allocated and never handed out
-                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(fresh, Self::capacity(k))) });
+                // SAFETY: just taken and never handed out
+                unsafe { self.memory.give(memory, Self::layout(k)) };
                 won
             }
         }
@@ -477,7 +542,7 @@ impl<T> SegVec<T> {
     }
 }
 
-impl<T> Extend<T> for SegVec<T> {
+impl<T, M: Memory> Extend<T> for SegVec<T, M> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for v in iter {
             self.push(v);
@@ -485,14 +550,18 @@ impl<T> Extend<T> for SegVec<T> {
     }
 }
 
-impl<T> Drop for SegVec<T> {
+impl<T, M: Memory> Drop for SegVec<T, M> {
     fn drop(&mut self) {
-        drop(self.take());
-        for (k, seg) in self.segments.iter_mut().enumerate() {
-            let p = *seg.get_mut();
-            if !p.is_null() {
-                // SAFETY: the segment is the Box<[Cell<T>]> from segment(), and its elements were all taken
-                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, Self::capacity(k))) });
+        if needs_drop::<T>() {
+            drop(self.take());
+        }
+        if M::WHOLESALE {
+            return;
+        }
+        for (k, segment) in self.segments.iter_mut().enumerate() {
+            if let Some(p) = NonNull::new(*segment.get_mut()) {
+                // SAFETY: from `segment()`, and its elements were all taken
+                unsafe { self.memory.give(p.cast(), Self::layout(k)) };
             }
         }
     }

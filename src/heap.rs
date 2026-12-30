@@ -9,6 +9,9 @@
 //!   The [`Heap::collect`] that follows only drains the grey objects gathered by the write barrier and then sweeps
 //!
 //! The handshake word: the top bit is the "start marking" request, the low bits count threads inside a scope. While the request is set, threads entering scope wait for it to clear.
+#[cfg(all(mapped, not(miri)))]
+mod image;
+
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -28,6 +31,8 @@ use crate::handle::{Invariant, LOGGED, REMEMBERED, RawSlot, RootTable, Tag};
 use crate::layout::{BLOCK, Block, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
 use crate::mark::Marking;
 use crate::pages::Pages;
+#[cfg(all(mapped, not(miri)))]
+use crate::segment::Segment;
 use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sweeper};
@@ -92,14 +97,14 @@ pub struct Heap<'heap> {
     /// [`Heap::shrink`] in progress: this round's sweep keeps no spare empty blocks and gives free lines back to the system
     shrinking: AtomicBool,
     /// Where blocks come from (Drop gives every block back first, and only then is it unmapped)
-    pages: Pages,
+    pages: Arc<Pages>,
     roots: Arc<RootTable>,
     /// Weak table: slots of [`crate::Weak`] (not roots; every collection clears the unmarked ones after marking)
     weaks: Arc<RootTable>,
     /// Handle table: one entry per object allocated with [`Scope::alloc_handle`], holding its current header. [`crate::Handle`]s point at the entry, so moving the object
     /// rewrites only the entry. Entries are roots in young collections and in the snapshot of concurrent marking; full collections trace them through the handles held by objects,
     /// and entries whose object died are cleared and reused
-    handles: RootTable,
+    handles: RootTable<Arc<Pages>>,
     /// Bytes newly taken since the last collection (counted by blocks / large objects)
     allocated: AtomicUsize,
     /// Bytes newly charged outside the heap since the last collection ([`Heap::charge_external`]): they make a collection due as `allocated` does,
@@ -121,6 +126,8 @@ pub struct Heap<'heap> {
     automatic: bool,
     /// Bytes taken before the last collection when it was a young collection (surviving young bytes after sweeping divided by it is the survival rate); 0 after a full collection
     young_allocated: usize,
+    /// It stays in its file as it is ([`Heap::save`]): dropping it ends nothing in it
+    saved: bool,
     /// Blocks / bytes evacuated by the last collection
     evacuated: (usize, usize),
     /// An allocation buffer reused by [`Heap::scope`]
@@ -225,7 +232,31 @@ impl Heap<'_> {
     /// with any other heap (checked at compile time). The heap is the outermost scope and lives for the closure.
     #[expect(clippy::new_ret_no_self, reason = "the heap lives in the closure, so its brand cannot escape")]
     pub fn new<R>(threads: NonZeroUsize, f: impl for<'heap> FnOnce(Heap<'heap>) -> R) -> R {
-        f(Heap::build(threads))
+        f(Heap::build(threads, Pages::anonymous(Self::any_id())))
+    }
+
+    /// A number for a heap whose maker did not choose one.
+    fn any_id() -> u32 {
+        let seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0);
+        #[expect(clippy::cast_possible_truncation, reason = "any 32 bits will do")]
+        let id = seed as u32;
+        id
+    }
+
+    /// As [`Heap::new`], in memory of the caller's: a file ([`Segment::create`]), or memory with a number chosen for it ([`Segment::anonymous`]).
+    ///
+    /// # Panics
+    ///
+    /// If there is a saved heap in `segment`, which is for [`Heap::open`].
+    #[cfg(all(mapped, not(miri)))]
+    pub fn new_in<R>(threads: NonZeroUsize, segment: Segment, f: impl for<'heap> FnOnce(Heap<'heap>) -> R) -> R {
+        f(Heap::build_in(threads, segment))
+    }
+
+    #[cfg(all(mapped, not(miri)))]
+    fn build_in(threads: NonZeroUsize, segment: Segment) -> Self {
+        assert!(!segment.is_saved(), "this segment has a heap in it already: open it");
+        Self::build(threads, Pages::new(segment))
     }
 }
 
@@ -236,12 +267,31 @@ impl Heap<'_> {
     /// No two heaps alive at the same time may share a brand while objects of one could be handed to the other: the brand is what keeps a
     /// [`ScopeLocal`] of one heap out of the other's objects.
     pub unsafe fn new_unchecked(threads: NonZeroUsize) -> Self {
-        Self::build(threads)
+        Self::build(threads, Pages::anonymous(Self::any_id()))
+    }
+
+    /// As [`Heap::new_in`], with a brand the caller picks.
+    ///
+    /// # Safety
+    /// As for [`Heap::new_unchecked`].
+    ///
+    /// # Panics
+    /// As [`Heap::new_in`].
+    #[cfg(all(mapped, not(miri)))]
+    pub unsafe fn new_unchecked_in(threads: NonZeroUsize, segment: Segment) -> Self {
+        Self::build_in(threads, segment)
+    }
+
+    /// Its number, by which pointers from other heaps ([`crate::Fat`]) name it: that of its [`Segment`](crate::Heap::new_in), or a random one.
+    pub fn id(&self) -> u32 {
+        self.pages.id()
     }
 }
 
 impl<'heap> Heap<'heap> {
-    fn build(threads: NonZeroUsize) -> Self {
+    /// A heap that nothing is in yet, or nothing that it knows of.
+    pub(crate) fn build(threads: NonZeroUsize, pages: Pages) -> Self {
+        let pages = Arc::new(pages);
         Self {
             _brand: PhantomData,
             pool: Pool::new(threads),
@@ -271,10 +321,10 @@ impl<'heap> Heap<'heap> {
             parallel_drop: AtomicBool::new(true),
             young_evacuation: AtomicU8::new(YoungEvacuation::default() as u8),
             shrinking: AtomicBool::new(false),
-            pages: Pages::default(),
+            handles: RootTable::new_in(Arc::clone(&pages)),
+            pages,
             roots: Arc::default(),
             weaks: Arc::default(),
-            handles: RootTable::default(),
             allocated: AtomicUsize::new(0),
             external_allocated: AtomicUsize::new(0),
             units: StorageUnits::default(),
@@ -285,6 +335,7 @@ impl<'heap> Heap<'heap> {
             recent: [0; WARM_CYCLES],
             young_allocated: 0,
             automatic: false,
+            saved: false,
             evacuated: (0, 0),
             spare: AtomicPtr::new(null_mut()),
         }
@@ -295,7 +346,7 @@ impl<'heap> Heap<'heap> {
     pub fn scope<R>(&mut self, f: impl for<'life> FnOnce(&mut Scope<'heap, 'life>) -> R) -> R {
         self.check_whole();
         let mut tlab = self.take_tlab();
-        tlab.adopt((self.id(), self.collections));
+        tlab.adopt((self.identity(), self.collections));
         let marking = NonZeroU32::new(*self.marking.get_mut());
         let r = {
             // Even if the closure panics, the gathered start bits must be written: if they were missed, the next pause recomputing lines would take lines of live objects as free
@@ -321,7 +372,7 @@ impl<'heap> Heap<'heap> {
     pub fn scope_shared_in<R>(&self, tlab: &mut Tlab, f: impl for<'life> FnOnce(&mut Scope<'heap, 'life>) -> R) -> R {
         self.check_whole();
         let _inside = Inside::enter(self);
-        tlab.adopt((self.id(), self.collections));
+        tlab.adopt((self.identity(), self.collections));
         // Concurrent marking starts only with no scopes open and ends only with the heap held exclusively, so it does not change within a shared scope
         let marking = NonZeroU32::new(self.marking.load(Ordering::Acquire));
         let flush = Flush(tlab, NonNull::from(&self.units));
@@ -557,7 +608,7 @@ impl<'heap> Heap<'heap> {
         self.parallel_drop.store(on, Ordering::Relaxed);
     }
 
-    /// Bytes the heap holds now: its blocks (32 KiB each), its large objects and the bytes charged
+    /// Bytes the heap holds now: its blocks (32 KiB each; a large object takes whole ones) and the bytes charged
     /// outside it ([`Heap::charge_external`], [`Heap::charge_held`]). It goes down only when sweeping gives blocks back or frees large objects, or a charge is dropped, so it does not depend on which collection ran last.
     pub fn used(&self) -> usize {
         self.units.footprint().total(self.pages.held())
@@ -1058,12 +1109,16 @@ impl Heap<'_> {
         &self.roots
     }
 
+    pub(crate) fn handles(&self) -> &RootTable<Arc<Pages>> {
+        &self.handles
+    }
+
     pub(crate) fn weaks(&self) -> &Arc<RootTable> {
         &self.weaks
     }
 
-    /// The heap's identity: the address of its root table (the heap itself may move).
-    fn id(&self) -> usize {
+    /// The heap's identity in this process: the address of its root table (the heap itself may move).
+    fn identity(&self) -> usize {
         Arc::as_ptr(&self.roots).addr()
     }
 
@@ -1114,8 +1169,9 @@ impl Heap<'_> {
     }
 }
 
-impl Drop for Heap<'_> {
-    fn drop(&mut self) {
+impl Heap<'_> {
+    /// Everything in it dies.
+    fn finalize_all(&mut self) {
         // No threads are started just to finalize
         let pool = core::mem::replace(&mut self.pool, Pool::new(NonZeroUsize::MIN)).settled();
         let parallel_drop = *self.parallel_drop.get_mut();
@@ -1132,6 +1188,14 @@ impl Drop for Heap<'_> {
         self.sweeper.finish(&pool, self, parallel_drop);
         debug_assert!(self.blocks.is_empty() && self.large.is_empty());
         debug_assert_eq!(self.units.footprint().objects(), 0, "every object counted when made was counted off when it died");
+    }
+}
+
+impl Drop for Heap<'_> {
+    fn drop(&mut self) {
+        if !self.saved {
+            self.finalize_all();
+        }
         let spare = *self.spare.get_mut();
         if !spare.is_null() {
             // SAFETY: from Box::into_raw
@@ -1470,7 +1534,7 @@ impl<'heap> Scope<'heap, '_> {
         // Also when a destructor panicked: the blocks of the buffer are swept by then
         let marking = &self.marking;
         heap.and_then(f, |heap| {
-            tlab.adopt((heap.id(), heap.collections));
+            tlab.adopt((heap.identity(), heap.collections));
             marking.set(NonZeroU32::new(*heap.marking.get_mut()));
         })
     }

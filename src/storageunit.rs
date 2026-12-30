@@ -2,7 +2,7 @@
 //!
 //! Two measures, both worked out when asked for:
 //!
-//! - total: what the heap holds, its blocks whole (free lines, holes and spare blocks included), its large objects and the bytes charged outside it
+//! - total: what the heap holds, its blocks whole (free lines, holes, spare blocks and what large objects leave of their last block included) and the bytes charged outside it
 //! - effective: what its objects take of that, headers included; an object counts from its allocation until it is swept or released, so garbage not yet collected counts
 //!
 //! Allocation buffers gather the bytes they cut and hand them over when they take a block and when their scope ends, so allocating an object costs nothing more.
@@ -26,7 +26,7 @@ pub const BYTES_PER_SU: usize = 128 << 10;
 /// What a heap takes, in storage units of 128 KiB, each rounded up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SuUsage {
-    /// What the heap holds: whole blocks with their free space, large objects, and the bytes charged outside it
+    /// What the heap holds: whole blocks with their free space, and the bytes charged outside it
     pub total: usize,
     /// What its objects take of that, without free space and fragmentation. Garbage counts until it is collected
     pub effective: usize,
@@ -172,7 +172,7 @@ impl Footprint {
 
     /// Bytes held, with `blocks` blocks.
     pub fn total(&self, blocks: usize) -> usize {
-        blocks * BLOCK + self.large.load(Ordering::Relaxed) + self.outside()
+        blocks * BLOCK + self.outside()
     }
 
     /// Bytes of the objects in the heap.

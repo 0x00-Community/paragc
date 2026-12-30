@@ -1,11 +1,13 @@
 //! The types of the objects in a heap: headers hold a number, and this table, one per heap, says what to do with an object of that number in this process.
 //!
-//! A number means the same wherever the heap's memory is read; the functions behind it are at other addresses in every process.
+//! A number means the same wherever the heap's memory is read: a saved heap comes with the numbers it uses and the [keys](TypeInfo::key) of their types, by which another process finds its own functions.
 use core::any::type_name;
 use core::marker::PhantomData;
 use core::mem::needs_drop;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
+
+use std::collections::HashMap;
 
 use crate::Trace;
 use crate::mark::Tracer;
@@ -19,17 +21,44 @@ pub struct TypeInfo {
     pub name: fn() -> &'static str,
     /// [`Trace::NO_EDGES`]
     pub no_edges: bool,
+    /// [`Trace::SELF_CONTAINED`]
+    pub self_contained: bool,
+    size: usize,
+    align: usize,
+    describe: fn(&mut Description),
 }
 
 struct InfoOf<T>(PhantomData<T>);
 
 impl<T: Trace> InfoOf<T> {
-    const INFO: TypeInfo = TypeInfo { visit: visit_as::<T>, drop: if needs_drop::<T>() { Some(drop_as::<T>) } else { None }, name: type_name::<T>, no_edges: T::NO_EDGES };
+    const INFO: TypeInfo = TypeInfo { visit: visit_as::<T>, drop: if needs_drop::<T>() { Some(drop_as::<T>) } else { None }, name: type_name::<T>, no_edges: T::NO_EDGES, self_contained: T::SELF_CONTAINED, size: size_of::<T>(), align: align_of::<T>(), describe: T::describe };
 }
 
 impl TypeInfo {
     pub fn of<T: Trace>() -> &'static Self {
         &InfoOf::<T>::INFO
+    }
+
+    /// The same type (a type can have more than one description).
+    pub fn is(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other) || ((self.size, self.align) == (other.size, other.align) && (self.name)() == (other.name)())
+    }
+
+    /// What tells the type in a file from others, and from what it was before its definition changed.
+    pub fn key(&self) -> u64 {
+        self.description().hash
+    }
+
+    fn description(&self) -> Description {
+        let mut d = Description { hash: FNV_START, edges: Vec::new() };
+        // How the compiler lays out a type can change with its version
+        d.text(env!("PARAGC_RUSTC"));
+        d.text((self.name)());
+        for n in [self.size, self.align] {
+            d.bytes(&n.to_ne_bytes());
+        }
+        (self.describe)(&mut d);
+        d
     }
 }
 
@@ -48,6 +77,64 @@ unsafe fn visit_as<T: Trace>(data: *mut u8, t: &mut Tracer<'_>) {
 unsafe fn drop_as<T>(data: *mut u8) {
     // SAFETY: see above
     unsafe { data.cast::<T>().drop_in_place() };
+}
+
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+/// What [`Trace::describe`] says of a type: what it looks like, for telling whether the objects in a file are what the program takes them for, and what its edges lead to.
+pub struct Description {
+    hash: u64,
+    edges: Vec<&'static TypeInfo>,
+}
+
+impl Description {
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    /// Its definition, in any form that changes when the definition does.
+    pub fn text(&mut self, text: &str) {
+        self.bytes(&text.len().to_ne_bytes());
+        self.bytes(text.as_bytes());
+    }
+
+    /// It has a `T` in it.
+    pub fn field<T: Trace>(&mut self) {
+        self.text(type_name::<T>());
+        T::describe(self);
+    }
+
+    /// It has an edge to a `T`.
+    pub fn edge<T: Trace>(&mut self) {
+        self.edges.push(TypeInfo::of::<T>());
+    }
+}
+
+/// Types a program knows, for [`Heap::open`](crate::Heap::open). With each come those its edges lead to; only what is behind a [`WordSlot`](crate::WordSlot) or was made something else with
+/// [`ScopeLocal::cast`](crate::ScopeLocal::cast) has to be named.
+#[derive(Default)]
+pub struct TypeSet(HashMap<u64, &'static TypeInfo>);
+
+impl TypeSet {
+    #[must_use]
+    pub fn with<T: Trace>(mut self) -> Self {
+        let mut found = vec![TypeInfo::of::<T>()];
+        while let Some(info) = found.pop() {
+            let d = info.description();
+            if self.0.insert(d.hash, info).is_none() {
+                found.extend(d.edges);
+            }
+        }
+        self
+    }
+
+    #[cfg(all(mapped, not(miri)))]
+    pub fn find(&self, key: u64) -> Option<&'static TypeInfo> {
+        self.0.get(&key).copied()
+    }
 }
 
 /// Types one heap can hold (a power of two)
@@ -85,6 +172,15 @@ impl Types {
             }
         }
         panic!("a heap holds objects of at most {CAP} types");
+    }
+
+    /// Give `info` the number `n`; false when there is no such number.
+    #[cfg(all(mapped, not(miri)))]
+    pub fn place(&self, n: usize, info: &'static TypeInfo) -> bool {
+        self.0.get(n).is_some_and(|at| {
+            at.store(core::ptr::from_ref(info).cast_mut(), Ordering::Release);
+            true
+        })
     }
 
     /// The type with number `n`, which an object of this heap has.
