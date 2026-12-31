@@ -16,6 +16,7 @@
 | 0.7.3 | 给 j8 的普通对象用的跨堆：`Shared::shareable`（逐个对象决定是否提升），指向留在私有堆的对象的边成为钉住的槽；`Scope::alloc_shared_handle`（句柄条目放在跨堆里，`Handle` / `HandleSlot` 是 `Shared`）；`alloc_handle_tail` / `alloc_shared_handle_tail`；`Heap::attach_cross_heap` 能接管原主人已不在的持久化跨堆 |
 | 0.8.0 | 存储单元顶替字节上限（不兼容的 API 改动）：`Heap::su_current`、`Heap::effective`、`Heap::watch_su` / `Heap::set_su_level` / `Heap::unwatch_su`；去掉 `Heap::set_limit`、`Heap::on_limit`、`Scope::set_limit`（[怎样迁移](storage-units.md)） |
 | 0.9.0 | 一个堆就是一个 `Segment`，可以是文件：`Heap::dump`、`Heap::save`、`Heap::open`；对象头里存类型编号，头缩到 16 字节；`Fat`：从堆外指向对象的指针。去掉：跨堆与 `crossheap` feature 的全部内容、`Far` 与一起回收、弱引用清空通知 |
+| 0.9.1 | Windows：堆也是一整段内存，按需取用和归还；文件里的堆仍只支持 Linux 与 macOS |
 
 ## 接下来
 
