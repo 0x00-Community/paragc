@@ -124,7 +124,7 @@ impl Sweeper {
     }
 
     /// As after a sweep that found `live` bytes.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub fn resume(&mut self, live: usize) {
         *self.live.get_mut() = live;
     }

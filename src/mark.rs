@@ -216,7 +216,7 @@ pub enum Mode<'t> {
     /// Notes the target's header; nothing in the heap changes ([`crate::Heap::snapshot`])
     List(&'t mut Vec<*const Header>),
     /// The whole heap is mapped this many bytes further on than when it was written: rewrites the edge, and does not look at the target, whose own turn comes
-    #[cfg_attr(any(not(mapped), miri), expect(dead_code, reason = "only asked for heaps in files"))]
+    #[cfg_attr(any(not(filed), miri), expect(dead_code, reason = "only asked for heaps in files"))]
     Shift(isize),
 }
 

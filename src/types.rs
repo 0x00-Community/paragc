@@ -22,7 +22,7 @@ pub struct TypeInfo {
     /// [`Trace::NO_EDGES`]
     pub no_edges: bool,
     /// [`Trace::SELF_CONTAINED`]
-    #[cfg_attr(any(not(mapped), miri), expect(dead_code, reason = "only asked for heaps in files"))]
+    #[cfg_attr(any(not(filed), miri), expect(dead_code, reason = "only asked for heaps in files"))]
     pub self_contained: bool,
     size: usize,
     align: usize,
@@ -46,7 +46,7 @@ impl TypeInfo {
     }
 
     /// What tells the type in a file from others, and from what it was before its definition changed.
-    #[cfg_attr(any(not(mapped), miri), expect(dead_code, reason = "only asked for heaps in files"))]
+    #[cfg_attr(any(not(filed), miri), expect(dead_code, reason = "only asked for heaps in files"))]
     pub fn key(&self) -> u64 {
         self.description().hash
     }
@@ -133,7 +133,7 @@ impl TypeSet {
         self
     }
 
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub fn find(&self, key: u64) -> Option<&'static TypeInfo> {
         self.0.get(&key).copied()
     }
@@ -177,7 +177,7 @@ impl Types {
     }
 
     /// Give `info` the number `n`; false when there is no such number.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub fn place(&self, n: usize, info: &'static TypeInfo) -> bool {
         self.0.get(n).is_some_and(|at| {
             at.store(core::ptr::from_ref(info).cast_mut(), Ordering::Release);

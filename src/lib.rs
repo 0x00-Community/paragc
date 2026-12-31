@@ -7,7 +7,10 @@ mod heap;
 mod layout;
 mod mark;
 mod pages;
-#[cfg(all(mapped, not(miri)))]
+#[cfg(all(filed, not(miri)))]
+mod segment;
+#[cfg(all(windows, not(miri)))]
+#[path = "segment_windows.rs"]
 mod segment;
 mod snapshot;
 mod storageunit;

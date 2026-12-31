@@ -6,8 +6,15 @@ fn main() {
     let line = |name: &str| version.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default().trim().to_owned();
     println!("cargo::rustc-env=PARAGC_RUSTC={} {}", line("release:"), line("commit-hash:"));
     println!("cargo::rustc-check-cfg=cfg(mapped)");
+    println!("cargo::rustc-check-cfg=cfg(filed)");
     println!("cargo::rustc-check-cfg=cfg(paragc_share_all)");
-    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux" || os == "macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // A heap is one stretch of memory
+    if ["linux", "macos", "windows"].contains(&&*os) {
         println!("cargo::rustc-cfg=mapped");
+    }
+    // It can be a file
+    if ["linux", "macos"].contains(&&*os) {
+        println!("cargo::rustc-cfg=filed");
     }
 }

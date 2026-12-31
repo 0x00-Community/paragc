@@ -301,7 +301,7 @@ impl Header {
     }
 
     /// Give the object the number that `info`, its type, has in `types`. SAFETY (caller): not moved, and nobody else uses the heap.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub unsafe fn renumber(&self, types: &Types, info: &'static TypeInfo) {
         self.what.store(Self::what(types, info), Ordering::Relaxed);
     }
@@ -312,7 +312,7 @@ impl Header {
     }
 
     /// The number of the object's type. Not for moved objects.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub fn number(&self) -> u32 {
         #[expect(clippy::cast_possible_truncation, reason = "the number is the low half")]
         let number = self.what.load(Ordering::Relaxed) as u32;
@@ -451,7 +451,7 @@ impl Block {
     }
 
     /// The parts that hold something after a collection with `epoch`: the metadata, then each run of lines in use.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub fn parts(self, epoch: u32) -> Vec<(NonNull<u8>, usize)> {
         let used = |i: usize| i < Self::FIRST_LINE || self.meta().lines[i].load(Ordering::Relaxed) == epoch;
         let mut parts = Vec::new();
@@ -465,7 +465,7 @@ impl Block {
 
     /// The block at `p` as it was saved right after a collection with `epoch`: on no queue, and whether it has free lines.
     /// SAFETY (caller): a block saved in this memory, which nobody uses yet.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub unsafe fn restore(p: NonNull<u8>, epoch: u32) -> (Self, bool) {
         let block = Self(p.cast());
         block.unlist();
