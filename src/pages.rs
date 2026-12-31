@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::Layout;
 #[cfg(any(not(mapped), miri))]
 use std::alloc::{alloc, dealloc};
-#[cfg(all(mapped, not(miri)))]
+#[cfg(all(filed, not(miri)))]
 use std::io;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use crate::segment::Segment;
 use crate::sync::Memory;
 use crate::types::Types;
 
-/// Memory becomes usable by this much at a time (Linux and macOS)
+/// Memory becomes usable by this much at a time (Linux, macOS and Windows)
 #[cfg(all(mapped, not(miri)))]
 const CHUNK: usize = PER_WORD * BLOCK;
 /// Blocks per word of [`Pages::used`]: a chunk
@@ -37,7 +37,7 @@ const DISCARD: usize = 64 * 1024 / BLOCK;
 
 /// Where heap memory comes from and goes back to (one per heap).
 ///
-/// Linux and macOS: the heap is one stretch of memory. Its addresses are reserved at the start, memory is taken as it is needed, by [`CHUNK`]s, and everything in the heap lies in runs of whole
+/// Linux, macOS and Windows: the heap is one stretch of memory. Its addresses are reserved at the start, memory is taken as it is needed, by [`CHUNK`]s, and everything in the heap lies in runs of whole
 /// blocks: single blocks for small objects, longer runs for large objects and the handle table. A bitmap says which blocks are taken; taking and freeing a run are a few atomic operations on it.
 ///
 /// Single blocks are pooled. Returned ones go to the warm pool first and keep their memory (the next round probably needs as many blocks, so giving it back and faulting it in again would be wasted);
@@ -200,6 +200,7 @@ impl Pages {
     }
 
     /// The memory has a heap in it already, whose `runs` of blocks (the first, and how many) are in use, all before block `end`; `held` of the blocks are objects'. False when two of them overlap or one is somewhere else.
+    #[cfg(all(filed, not(miri)))]
     pub fn occupy(&mut self, runs: impl IntoIterator<Item = (usize, usize)>, held: usize, end: usize) -> io::Result<bool> {
         let chunks = end.div_ceil(PER_WORD);
         if chunks * CHUNK > self.memory.size() {
@@ -227,6 +228,7 @@ impl Pages {
         self.memory.id()
     }
 
+    #[cfg(all(filed, not(miri)))]
     pub fn memory(&self) -> &Segment {
         &self.memory
     }

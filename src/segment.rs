@@ -8,7 +8,7 @@
 //! ends keeps others out.
 //!
 //! Addresses are reserved at the start and cost nothing; memory is taken as it is needed ([`Segment::commit`]).
-#![cfg(all(mapped, not(miri)))]
+#![cfg(all(filed, not(miri)))]
 use core::ptr::NonNull;
 use std::fs::{File, OpenOptions};
 use std::io;

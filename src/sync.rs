@@ -432,7 +432,7 @@ impl<T, M: Memory> SegVec<T, M> {
 
     /// Put together again from what [`SegVec::segments`] and [`SegVec::len`] gave.
     /// SAFETY (caller): these are its segments, in `memory`, holding `len` elements that were written.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub unsafe fn restore(memory: M, segments: impl IntoIterator<Item = NonNull<u8>>, len: usize) -> Self {
         let mut vec = Self::new_in(memory);
         for (place, segment) in vec.segments.iter_mut().zip(segments) {
@@ -443,7 +443,7 @@ impl<T, M: Memory> SegVec<T, M> {
     }
 
     /// Where its segments are, and the bytes of each.
-    #[cfg(all(mapped, not(miri)))]
+    #[cfg(all(filed, not(miri)))]
     pub fn segments(&self) -> impl Iterator<Item = (NonNull<u8>, usize)> {
         self.segments.iter().enumerate().map_while(|(k, segment)| Some((NonNull::new(segment.load(Ordering::Acquire))?.cast(), Self::layout(k).size())))
     }
