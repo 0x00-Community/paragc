@@ -9,7 +9,7 @@
 //!   The [`Heap::collect`] that follows only drains the grey objects gathered by the write barrier and then sweeps
 //!
 //! The handshake word: the top bit is the "start marking" request, the low bits count threads inside a scope. While the request is set, threads entering scope wait for it to clear.
-#[cfg(all(mapped, not(miri)))]
+#[cfg(all(filed, not(miri)))]
 #[path = "image.rs"]
 mod image;
 
