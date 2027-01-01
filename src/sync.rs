@@ -56,6 +56,14 @@ impl<T> PerWorker<T> {
     }
 }
 
+impl<T> PerWorker<Vec<T>> {
+    /// Move `items` to those in the place of worker `me`. SAFETY (caller): as for [`PerWorker::take`].
+    pub unsafe fn add(&self, me: usize, items: &mut Vec<T>) {
+        // SAFETY: see above
+        unsafe { &mut *self.0[me].get() }.get_or_insert_default().append(items);
+    }
+}
+
 /// Where the segments of a [`SegVec`] come from.
 pub trait Memory {
     /// Capacity of the first segment (a power of two); each later segment doubles

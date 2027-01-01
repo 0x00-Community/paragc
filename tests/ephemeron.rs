@@ -361,6 +361,84 @@ fn nested_tables_die_level_by_level() {
     assert_eq!(world.dead_count(), 9);
 }
 
+/// Tables reached before the calling thread has had its share of marking alone, with work left for the round of all workers after it: the entries left pending in both are settled
+#[test]
+fn entries_of_the_first_round_are_settled_with_those_of_the_next() {
+    const TABLES: usize = if cfg!(miri) { 8 } else { 400 };
+    const FILL: usize = if cfg!(miri) { 20 } else { 200 };
+    for young in [false, true] {
+        let mut world = World::new(1 + TABLES * (3 + FILL));
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 20) };
+        let (holder, tables) = heap.scope_shared(|m| {
+            let holder = world.node(m, TABLES);
+            let mut tables = Vec::new();
+            for slot in &holder.out {
+                let at = world.node(m, FILL);
+                let t = map(m);
+                let (k, v) = (world.node(m, 0), world.node(m, 0));
+                insert(m, t, k, v);
+                at.map.set(m, Some(t));
+                for fill in &at.out {
+                    fill.set(m, Some(world.node(m, 0)));
+                }
+                slot.set(m, Some(at));
+                tables.push(m.weak::<MapB>(t));
+            }
+            (m.global::<NodeB>(holder), tables)
+        });
+        if young {
+            heap.collect_young();
+        } else {
+            heap.collect();
+        }
+        for t in &tables {
+            let ids = heap.scope_shared(|m| m.upgrade(t).expect("held by its node").ids());
+            assert_eq!(ids, [None], "young {young}");
+        }
+        assert_eq!(world.dead_count(), 2 * TABLES, "young {young}");
+        drop((holder, tables));
+    }
+}
+
+/// An entry that stays pending while a value traced after it leads to a table with pending entries of its own
+#[test]
+fn entries_left_by_a_pass_are_settled_with_those_it_finds() {
+    const DEEP: usize = 20;
+    let mut world = World::new(10 + 2 * DEEP);
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 21) };
+    // Keys far below roots that come before and after that of the table: one of them is reached after it, whichever way roots are gone through
+    let (before, outer, after, inner) = heap.scope_shared(|m| {
+        let outer = map(m);
+        let mut inner = Vec::new();
+        let mut lead = |world: &mut World| {
+            let (key, value, within) = (world.node(m, 0), world.node(m, 0), map(m));
+            value.map.set(m, Some(within));
+            insert(m, outer, key, value);
+            insert(m, within, world.node(m, 0), world.node(m, 0));
+            inner.push(m.weak::<MapB>(within));
+            (0..DEEP).fold(key, |below, _| {
+                let above = world.node(m, 1);
+                above.out[0].set(m, Some(below));
+                above
+            })
+        };
+        let before = m.global::<NodeB>(lead(&mut world));
+        insert(m, outer, world.node(m, 0), world.node(m, 0));
+        let outer_held = m.global::<MapB>(outer);
+        let after = m.global::<NodeB>(lead(&mut world));
+        (before, outer_held, after, inner)
+    });
+    heap.collect();
+    assert_eq!(ids(&heap, &outer), [Some((0, 1)), None, Some((6 + DEEP, 7 + DEEP))]);
+    for within in &inner {
+        assert_eq!(heap.scope_shared(|m| m.upgrade(within).expect("held by the value").ids()), [None]);
+    }
+    assert_eq!(world.dead_count(), 6);
+    drop((before, after));
+    heap.collect();
+    assert_eq!(world.dead_count(), 10 + 2 * DEEP);
+}
+
 /// A table released by count (an old object losing its last counted reference) traces its entries in release mode: nothing pending, and the stuck keys and values are not released by it
 #[test]
 fn tables_released_by_count() {
