@@ -1031,11 +1031,11 @@ impl<'g> Marking<'g> {
         }
     }
 
-    /// Hand a worker's pending ephemeron entries back (on its own thread, at the end of its round).
+    /// Hand a worker's pending ephemeron entries back (on its own thread, at the end of its round), to those already there: worker 0 has some from marking alone and from the pass before.
     fn hand_back(&self, me: usize, t: &mut Tracer<'_>) {
         if !t.pending.is_empty() {
-            // SAFETY: on worker me's thread; the entries of the rounds before were taken by the fixpoint
-            unsafe { self.pending.put(me, core::mem::take(&mut t.pending)) };
+            // SAFETY: on worker me's thread
+            unsafe { self.pending.add(me, &mut t.pending) };
         }
     }
 
