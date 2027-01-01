@@ -1,5 +1,5 @@
 //! What cannot be had is refused with an error: the process goes on, and the heap is as it was. Each case runs in a process of its own whose address space is limited.
-#![cfg(target_os = "linux")]
+#![cfg(all(feature = "std", target_os = "linux"))]
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::process::Command;

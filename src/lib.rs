@@ -19,7 +19,7 @@ mod pages;
 mod queue;
 #[cfg(all(filed, not(miri)))]
 mod segment;
-#[cfg(all(windows, not(miri)))]
+#[cfg(all(mapped, windows, not(miri)))]
 #[path = "segment_windows.rs"]
 mod segment;
 #[cfg(feature = "std")]
