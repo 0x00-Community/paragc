@@ -12,6 +12,7 @@
 //! - line marks hold epochs: during marking every live object writes this round's epoch into the lines it spans, so "line mark ≠ current epoch" means a free line
 //! - the start bitmap has one bit per granule: sweeping uses it to find objects one by one and finalize the dead ones
 //! - between two collections a block belongs to a single allocation buffer ([`crate::Tlab`]), so writing metadata during allocation is uncontended
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -42,6 +43,7 @@ const SHARE_ALL: bool = cfg!(any(miri, paragc_share_all));
 /// goes by the square root. Measured with rounds of a young collection, concurrent marking and a full collection, a tenth of the heap replaced in each, on a machine of 104 cores: 30 MiB did best
 /// with about 7 threads, 100 MiB with 12 and 400 MiB with 25 to 50, and this gives 7, 14 and 28. One thread for every 8 blocks took 5 to 14 times the CPU time and no less time.
 /// With only 8 of the cores none of the numbers tried did better than another there.
+#[cfg(feature = "std")]
 pub fn threads_for(units: usize) -> usize {
     if SHARE_ALL { units } else { units.isqrt() / 4 }
 }

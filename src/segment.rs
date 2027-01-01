@@ -9,6 +9,9 @@
 //!
 //! Addresses are reserved at the start and cost nothing; memory is taken as it is needed ([`Segment::commit`]).
 #![cfg(all(filed, not(miri)))]
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use std::fs::{File, OpenOptions};
 use std::io;

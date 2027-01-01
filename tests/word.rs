@@ -93,7 +93,7 @@ fn walk<'h>(heap: &Heap<'h>, root: &ScopeGlobal<'h, 'h, NodeB>) -> usize {
 #[test]
 fn survives_full_collections_and_cut_frees_the_rest() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 1) };
     let root = build(&heap, LEN, &drops);
     for _ in 0..3 {
         heap.collect();
@@ -119,7 +119,7 @@ fn survives_full_collections_and_cut_frees_the_rest() {
 /// Young nodes hung in old nodes' words (remembered set) survive young collections (all three evacuation modes); discarded young nodes are reclaimed
 fn young(mode: YoungEvacuation) {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 2) };
     heap.set_young_evacuation(mode);
     let root = build(&heap, LEN, &drops);
     heap.collect();
@@ -162,7 +162,7 @@ fn young_collection_moving_remembered() {
 #[test]
 fn concurrent_marking_while_rewriting() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 3) };
     let root = build(&heap, LEN, &drops);
     heap.collect();
     for round in 0..4 {

@@ -19,16 +19,17 @@
 //! Finalizing only on the caller's thread ([`crate::Heap::set_parallel_drop`] off): other workers still judge death, clear start bits and compute lines in parallel,
 //! but put dead objects, together with the swept blocks, into a pending list; the caller (worker 0 of the pool) finalizes them before handing the blocks out / back to the system.
 //! Memory freed in destructors was mostly allocated on mutator threads, and freeing it across threads makes the allocator contend (glibc's arena locks).
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crossbeam_deque::{Injector, Steal, Worker};
 use crossbeam_utils::Backoff;
 
 use crate::Heap;
 use crate::layout::{Block, Header, SOLO_BUDGET, State};
 use crate::mark::{Mode, Round, Tracer};
 use crate::pages::Pages;
+use crate::queue::{Injector, Steal, Worker};
 use crate::sync::{Bell, Panics, Pool};
 
 /// A separately allocated large object (header pointer).

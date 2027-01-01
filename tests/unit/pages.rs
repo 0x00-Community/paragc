@@ -1,4 +1,5 @@
 //! The bitmap of blocks and the runs taken from it.
+use alloc::vec::Vec;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 

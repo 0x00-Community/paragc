@@ -20,7 +20,7 @@ unsafe impl Trace for Bytes {
 }
 
 fn a_large_object_is_refused() {
-    Heap::new(NonZeroUsize::MIN, |mut heap| {
+    Heap::numbered(NonZeroUsize::MIN, 1, |mut heap| {
         for _ in 0..3 {
             heap.scope(|s| {
                 let refused = s.try_alloc_tail(Bytes, LARGE, |_| unreachable!("there is nothing to fill"));
@@ -55,7 +55,7 @@ fn threads_are_refused() {
         // SAFETY: plain values
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const room) }, 0);
     };
-    Heap::new(NonZeroUsize::new(MOST).unwrap(), |mut heap| {
+    Heap::numbered(NonZeroUsize::new(MOST).unwrap(), 2, |mut heap| {
         let lists: Vec<ScopeGlobal<'_, '_, LinkB>> = heap.scope_shared(|s| (0..LISTS).map(|_| s.global((1..LINKS).fold(s.alloc(Link(Slot::default())), |head, _| s.alloc(Link(head.into()))))).collect());
         let pages: u64 = std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').next().unwrap().parse().unwrap();
         limit(pages * 4096 + STACKS);

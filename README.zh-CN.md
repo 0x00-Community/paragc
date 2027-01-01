@@ -13,7 +13,7 @@
 
 [![Heap](https://img.shields.io/badge/heap-mark--region%20%C2%B7%20evacuating-8A2BE2?style=flat-square)](#-怎么做的)
 [![Mark](https://img.shields.io/badge/mark-parallel%20%C2%B7%20work%20stealing-262D3A?style=flat-square)](#-怎么做的)
-[![std](https://img.shields.io/badge/std-required-283272?style=flat-square)](#-规则)
+[![std](https://img.shields.io/badge/std-%E5%8F%AF%E9%80%89-283272?style=flat-square)](#-规则)
 
 [🇺🇸 English](README.md) · **🇨🇳 简体中文** · [📖 paragc 之书](https://paragc.app238.com/zh-CN/)
 
@@ -209,7 +209,7 @@ Heap::new(NonZeroUsize::MIN, |mut heap| {
 - `Weak` 不保活：只有弱引用指着的年轻对象下一次年轻回收就清空，老对象下一次完整回收清空。读要带它所在堆的 `Scope`（`m.upgrade(&weak)`）。
 - `Fat` 用 `Scope::fat` 建、用 `Scope::thin` 读，都在对象所在的堆的 scope 里；对象要靠那个堆自己留住。
 - 回收进行中释放的根，它指的对象可能要到下一次回收才死。
-- 只支持 `std`。
+- `std` 是一个 feature，默认开启。关掉它（`default-features = false`）后只需要 `core`、`alloc` 和指针宽度、64 位的原子操作，回收器完整可用，但活都由调用线程自己干，内存来自程序的分配器，析构函数或追踪里的 panic 也接不住：析构函数里的会终止程序。少掉的有：回收线程、堆文件（`Segment`、`dump`、`save`、`open`）、`snapshot`、`SuEdge::Growth`，以及给堆取随机编号的 `Heap::new`（改用 `Heap::numbered`）。
 
 ## ✅ 验证
 

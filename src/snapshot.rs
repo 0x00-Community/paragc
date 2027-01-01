@@ -1,12 +1,12 @@
 //! Heap snapshots ([`crate::Heap::snapshot`]): the objects alive, what each holds, and why it stays.
+use alloc::vec::Vec;
 use core::ops::Range;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use crossbeam_deque::Worker;
-
 use crate::layout::Header;
 use crate::mark::{Mode, Round, Tracer};
+use crate::queue::Worker;
 use crate::types::Types;
 
 /// An object of a [`Snapshot`].
@@ -91,7 +91,7 @@ impl Snapshot {
     ///
     /// If there is no such object.
     pub fn path_to(&self, object: usize) -> Vec<usize> {
-        let mut path: Vec<_> = std::iter::successors(Some(object), |&at| self.objects[at].holder).collect();
+        let mut path: Vec<_> = core::iter::successors(Some(object), |&at| self.objects[at].holder).collect();
         path.reverse();
         path
     }

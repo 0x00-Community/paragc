@@ -65,7 +65,7 @@ fn sum_list<'h>(heap: &Heap<'h>, root: &ScopeGlobal<'h, 'h, NodeB>) -> u64 {
 
 #[test]
 fn rooted_list_survives() {
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 1) };
     let root = build_list(&heap, LIST_LEN);
     // Garbage: not rooted
     heap.scope_shared(|m| {
@@ -81,7 +81,7 @@ fn rooted_list_survives() {
 #[test]
 fn garbage_is_finalized() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 2) };
     let kept: ScopeGlobal<'_, '_, TreeB> = heap.scope_shared(|m| {
         let leaf = || Slot::from(m.alloc(Tree::Leaf(Counted(drops.clone()))));
         let keep = m.alloc(Tree::Branch { left: leaf(), right: leaf() });
@@ -100,7 +100,7 @@ fn garbage_is_finalized() {
 #[test]
 fn heap_drop_finalizes_everything() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let heap = unsafe { Heap::new_unchecked(THREADS) };
+    let heap = unsafe { Heap::numbered_unchecked(THREADS, 3) };
     let root: ScopeGlobal<'_, '_, TreeB> = heap.scope_shared(|m| m.global(m.alloc(Tree::Leaf(Counted(drops.clone())))));
     drop(heap);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -110,7 +110,7 @@ fn heap_drop_finalizes_everything() {
 #[test]
 fn threads_mutate_at_once() {
     const WRITERS: u64 = 4;
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 4) };
     let roots: Vec<ScopeGlobal<'_, '_, NodeB>> = std::thread::scope(|s| {
         let heap = &heap;
         let handles: Vec<_> = (0..WRITERS).map(|_| s.spawn(move || build_list(heap, LIST_LEN))).collect();
@@ -125,7 +125,7 @@ fn threads_mutate_at_once() {
 #[test]
 fn blocks_are_reused() {
     const ROUNDS: usize = if cfg!(miri) { 3 } else { 20 };
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 5) };
     let root = build_list(&heap, LIST_LEN);
     let mut peak = 0;
     for round in 0..ROUNDS {
@@ -147,7 +147,7 @@ fn large_objects() {
     const BIG: usize = 64 * 1024;
     /// The size class using the global allocator (half a block up to 64 KiB)
     const MID: usize = 20 * 1024;
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 6) };
     let root: ScopeGlobal<'_, '_, TreeB> = heap.scope_shared(|m| {
         let big = m.alloc(vec![7u8; BIG]);
         let _garbage = m.alloc([0u64; BIG / 8]);
@@ -267,7 +267,7 @@ fn collect_all<T: Send>(heaps: &mut [Heap], dropping: Vec<T>) {
 #[test]
 fn eight_threads_eight_heaps_crossed() {
     let ledger = Ledger::default();
-    let mut heaps: Vec<Heap<'static>> = (0..HEAPS).map(|_| unsafe { Heap::new_unchecked(THREADS) }).collect();
+    let mut heaps: Vec<Heap<'static>> = (0..HEAPS).map(|_| unsafe { Heap::numbered_unchecked(THREADS, 7) }).collect();
     let mut kept_prev: Vec<(usize, ScopeGlobal<'_, '_, ItemB>)> = Vec::new();
     for round in 0..CROSS_ROUNDS {
         // Make: thread t makes chains on heap (t + k + round) % HEAPS in turn
@@ -373,7 +373,7 @@ fn deep_binary_tree() {
     const ALL: usize = (1 << DEPTH) - 1;
     const HALF: usize = (1 << (DEPTH - 1)) - 1;
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 8) };
     let root = build_tree(&heap, &drops, DEPTH);
     heap.collect();
     assert_eq!(drops.load(Ordering::Relaxed), 0);
@@ -393,7 +393,7 @@ fn deep_binary_tree() {
 fn deep_chain() {
     const LEN: usize = if cfg!(miri) { 500 } else { 1_000_000 };
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 9) };
     let root: ScopeGlobal<'_, '_, BinB> = heap.scope_shared(|m| {
         let mut top: Option<ScopeLocal<'_, '_, Bin<'_, '_>>> = None;
         for _ in 0..LEN {
@@ -515,7 +515,7 @@ fn x_edge_reach(heaps: &[Heap<'static>], h: usize, tree: &ScopeGlobal<'static, '
 fn crossed_deep_trees() {
     let ledger = Ledger::default();
     let dropped = || ledger.dropped.load(Ordering::Relaxed);
-    let mut heaps: Vec<Heap<'static>> = (0..HEAPS).map(|_| unsafe { Heap::new_unchecked(THREADS) }).collect();
+    let mut heaps: Vec<Heap<'static>> = (0..HEAPS).map(|_| unsafe { Heap::numbered_unchecked(THREADS, 10) }).collect();
     // 1. Each thread makes a deep chain on its own heap
     let chains: Vec<ScopeGlobal<'_, '_, XB>> = std::thread::scope(|s| {
         let (heaps, ledger) = (&heaps, &ledger);
@@ -749,7 +749,7 @@ fn board<'h>(heap: &Heap<'h>) -> ScopeGlobal<'h, 'h, BoardB> {
 #[test]
 fn concurrent_marking_while_relinking() {
     let moves = Moves::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 11) };
     let board = board(&heap);
     for round in 0..MARK_ROUNDS {
         moves.round(&heap, &board, round, |h| assert!(h.mark_concurrently(), "this round is not marking yet"));
@@ -765,7 +765,7 @@ fn concurrent_marking_while_relinking() {
 #[test]
 fn concurrent_sweeping_while_relinking() {
     let moves = Moves::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 12) };
     let board = board(&heap);
     for round in 0..MARK_ROUNDS {
         moves.round(&heap, &board, round, |h| assert!(h.mark_concurrently(), "this round is not marking yet"));
@@ -801,7 +801,7 @@ fn evacuation_compacts_sparse_blocks() {
     const ITEMS: u64 = if cfg!(miri) { 4_000 } else { 64_000 };
     const KEEP_EVERY: u64 = 16;
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 13) };
     let keep: ScopeGlobal<'_, '_, KeepB> = heap.scope_shared(|m| {
         let mut items = Vec::new();
         for value in 0..ITEMS {
@@ -855,7 +855,7 @@ fn evacuation_with_shared_children() {
     const CHILDREN: u64 = 64;
     const KEEP_EVERY: u64 = 8;
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 14) };
     let family: ScopeGlobal<'_, '_, FamilyB> = heap.scope_shared(|m| {
         let children: Vec<_> = (0..CHILDREN).map(|value| m.alloc(Cell8 { value, tag: Counted(drops.clone()) })).collect();
         let mut parents = Vec::new();
@@ -900,7 +900,7 @@ fn young_collection_frees_only_young_garbage() {
     const YOUNG: usize = if cfg!(miri) { 120 } else { 20_000 };
     const OLD_DISCARD: usize = OLD / 4;
     let moves = Moves::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 15) };
     let board = board(&heap);
     // Old nodes: one chain each on slots 0 and 2, all old after a full collection
     heap.scope_shared(|m| {
@@ -959,7 +959,7 @@ fn young_collection_frees_only_young_garbage() {
 #[test]
 fn young_collections_while_relinking() {
     let moves = Moves::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 16) };
     let board = board(&heap);
     for round in 0..MARK_ROUNDS * 2 {
         match round % 3 {
@@ -1005,7 +1005,7 @@ brand!(HoldersB = for<'heap, 'scope> Holders<'heap, 'scope>);
 fn reference_counting_leaves_cycles_to_tracing() {
     const PAIRS: usize = if cfg!(miri) { 20 } else { 500 };
     let moves = Moves::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 17) };
     let root: ScopeGlobal<'_, '_, HoldersB> = heap.scope_shared(|m| m.global(m.alloc(Holders { head: Slot::default(), plain: Slot::default() })));
     heap.scope_shared(|m| {
         let holders = m.scope_in(&root);
@@ -1041,7 +1041,7 @@ fn reference_counting_leaves_cycles_to_tracing() {
 fn background_release_while_mutating() {
     const CHAIN: usize = if cfg!(miri) { 60 } else { 20_000 };
     let moves = Moves::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 18) };
     let board = board(&heap);
     let spare: ScopeGlobal<'_, '_, BoardB> = heap.scope_shared(|m| m.global(m.alloc(Board { cells: vec![Slot::default()] })));
     // A long old chain hangs on another board, with trustworthy counts after a full collection
@@ -1090,7 +1090,7 @@ fn concurrent_marking_recounts() {
     let moves = Moves::default();
     // The old chain is accounted separately (not on the main board, not in moves' ledger)
     let chain = Ledger::default();
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 19) };
     let board = board(&heap);
     let spare: ScopeGlobal<'_, '_, BoardB> = heap.scope_shared(|m| m.global(m.alloc(Board { cells: vec![Slot::default()] })));
     heap.scope_shared(|m| {
@@ -1123,7 +1123,7 @@ fn gc_from_raw_round_trip() {
     // Layout: one pointer in size, and so is the Option (repr(transparent) + NonNull)
     assert_eq!(size_of::<ScopeLocal<'static, 'static, u64>>(), size_of::<*const u64>());
     assert_eq!(size_of::<Option<ScopeLocal<'static, 'static, u64>>>(), size_of::<*const u64>());
-    let heap = unsafe { Heap::new_unchecked(THREADS) };
+    let heap = unsafe { Heap::numbered_unchecked(THREADS, 20) };
     heap.scope_shared(|m| {
         let a = m.alloc(Node { value: 7, next: None });
         let b = m.alloc(Node { value: 8, next: Some(a) });
@@ -1141,7 +1141,7 @@ fn gc_from_raw_round_trip() {
 /// a holder promoted before the first full collection (counts still untrustworthy, promotion does not recount) keeps the young leaves written into it alive through the next young collection.
 #[test]
 fn promoted_slots_remember_young_values() {
-    let heap = &mut unsafe { Heap::new_unchecked(THREADS) };
+    let heap = &mut unsafe { Heap::numbered_unchecked(THREADS, 21) };
     let drops = Arc::new(AtomicUsize::new(0));
     let holder: ScopeGlobal<'_, '_, TreeB> = heap.scope_shared(|m| m.global(m.alloc(Tree::Branch { left: Slot::default(), right: Slot::default() })));
     heap.collect_young();
@@ -1194,7 +1194,7 @@ fn serial_drop_stays_on_the_caller() {
     const DEPTH: u32 = if cfg!(miri) { 6 } else { 15 };
     let nodes = (1usize << DEPTH) - 1;
     let ledger = Arc::new((std::thread::current().id(), AtomicUsize::new(0), AtomicUsize::new(0)));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 22) };
     heap.set_parallel_drop(false);
     let tree = |heap: &Heap<'static>| -> ScopeGlobal<'static, 'static, TwigB> {
         heap.scope_shared(|m| {
@@ -1264,7 +1264,7 @@ fn medium_objects_overflow_without_wasting_holes() {
     const HOLES: usize = if cfg!(miri) { 300 } else { 6000 };
     /// Block size (paragc::layout::BLOCK)
     const BLOCK: usize = 32 * 1024;
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 23) };
     // Allocate line-sized objects back to back and discard one in three: after a full collection every dead one is a single-line hole (blocks 2/3 live, not evacuated)
     let lines: ScopeGlobal<'_, '_, LinesB> = heap.scope_shared(|m| {
         let all: Vec<_> = (0..3 * HOLES).map(|_| m.alloc(Line { fill: [0; 30] })).collect();
@@ -1335,7 +1335,7 @@ fn young_evacuation_moves_survivors() {
     let n = usize::try_from(LEN).expect("chain length");
     for mode in [YoungEvacuation::Full, YoungEvacuation::SkipRemembered, YoungEvacuation::Off] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 24) };
         heap.set_young_evacuation(mode);
         let anchor: ScopeGlobal<'_, '_, AnchorB> = heap.scope_shared(|m| m.global(m.alloc(Anchor { head: Slot::default() })));
         heap.collect();
@@ -1378,7 +1378,7 @@ fn young_evacuation_moves_survivors() {
 #[test]
 fn shrink_keeps_objects_and_reuses_lines() {
     const HOLES: usize = if cfg!(miri) { 100 } else { 3000 };
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 25) };
     let lines: ScopeGlobal<'_, '_, LinesB> = heap.scope_shared(|m| {
         let all: Vec<_> = (0..3 * HOLES).map(|i| m.alloc(Line { fill: [i as u64; 30] })).collect();
         m.global(m.alloc(Lines { kept: all.iter().enumerate().filter(|(i, _)| i % 3 == 0).map(|(_, &l)| Slot::from(Some(l))).collect() }))
@@ -1412,7 +1412,7 @@ fn list_addrs<'h>(heap: &Heap<'h>, root: &ScopeGlobal<'h, 'h, NodeB>) -> Vec<usi
 fn young_collection_promotes_in_place_when_most_survive() {
     // Survival is judged by the blocks taken, so the lists have to fill some
     const LEN: u64 = if cfg!(miri) { 2_000 } else { LIST_LEN };
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 26) };
     let first = build_list(&heap, LEN);
     heap.collect_young();
     // All survived: the next one does not move

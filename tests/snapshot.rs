@@ -1,4 +1,5 @@
 //! Snapshots list what is alive: every object once, with its type and size, what it holds, and why it stays.
+#![cfg(feature = "std")]
 use std::collections::HashSet;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;

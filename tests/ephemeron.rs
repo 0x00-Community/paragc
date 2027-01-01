@@ -155,7 +155,7 @@ fn ids<'h>(heap: &Heap<'h>, map: &ScopeGlobal<'h, 'h, MapB>) -> Vec<Option<(usiz
 #[test]
 fn own_key_cycle_dies_in_full_collections() {
     let mut world = World::new(4);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 1) };
     let (table, keep) = heap.scope_shared(|m| {
         let t = map(m);
         let mut keys = Vec::new();
@@ -184,7 +184,7 @@ fn own_key_cycle_dies_in_full_collections() {
 fn young_tables_in_young_collections() {
     for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
         let mut world = World::new(6);
-        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 2) };
         heap.set_young_evacuation(mode);
         heap.collect();
         let (table, keep) = heap.scope_shared(|m| {
@@ -224,7 +224,7 @@ fn young_tables_in_young_collections() {
 #[test]
 fn old_tables_wait_for_full_collections() {
     let mut world = World::new(5);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 3) };
     // The keys hang from a holder (a counted reference), not from a root
     let (table, holder) = heap.scope_shared(|m| {
         let t = map(m);
@@ -278,7 +278,7 @@ fn chain<'h>(heap: &Heap<'h>, world: &mut World, links: usize, garbage: usize) -
 fn chains_need_one_pass_per_link() {
     const N: usize = if cfg!(miri) { 20 } else { 500 };
     let mut world = World::new(2 * N + 1);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 4) };
     let (table, first, values) = chain(&heap, &mut world, N, 0);
     heap.collect();
     assert_eq!(world.dead_count(), 0, "every link is reachable from the head");
@@ -297,7 +297,7 @@ fn chains_under_evacuation() {
     // Enough for the few sparse blocks it takes to evacuate at all
     const GARBAGE: usize = if cfg!(miri) { 100 } else { 60 };
     let mut world = World::new(2 * N + 1 + N * GARBAGE);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 5) };
     let (table, first, _) = chain(&heap, &mut world, N, GARBAGE);
     heap.collect();
     assert_eq!(world.dead_count(), N * GARBAGE);
@@ -326,7 +326,7 @@ fn chains_under_evacuation() {
 #[test]
 fn nested_tables_die_level_by_level() {
     let mut world = World::new(9);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 6) };
     let (top, keys) = heap.scope_shared(|m| {
         let maps = [map(m), map(m), map(m)];
         let mut keys = Vec::new();
@@ -365,7 +365,7 @@ fn nested_tables_die_level_by_level() {
 #[test]
 fn tables_released_by_count() {
     let mut world = World::new(5);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 7) };
     let (holder, key) = heap.scope_shared(|m| {
         let holder = world.node(m, 0);
         let t = map(m);
@@ -396,7 +396,7 @@ fn tables_released_by_count() {
 #[test]
 fn concurrent_marking_keeps_entries() {
     let mut world = World::new(2);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 8) };
     let table = heap.scope_shared(|m| {
         let t = map(m);
         let k = world.node(m, 0);
@@ -427,7 +427,7 @@ fn concurrent_marking_keeps_entries() {
 #[test]
 fn sticks_survive_parity_flips() {
     let mut world = World::new(3);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 9) };
     let (table, holder) = heap.scope_shared(|m| {
         let t = map(m);
         let holder = world.node(m, 1);
@@ -452,7 +452,7 @@ fn sticks_survive_parity_flips() {
 
 #[test]
 fn stats_from_a_scope() {
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 10) };
     assert_eq!(heap.last_collection(), None);
     heap.collect_young();
     heap.collect();
@@ -480,7 +480,7 @@ fn random_graphs_match_a_naive_fixpoint() {
             usize::try_from(rng % n as u64).expect("small")
         };
         let mut world = World::new(NODES + 1);
-        let mut heap = unsafe { Heap::new_unchecked(NonZeroUsize::new(if cfg!(miri) { 2 } else { 8 }).unwrap()) };
+        let mut heap = unsafe { Heap::numbered_unchecked(NonZeroUsize::new(if cfg!(miri) { 2 } else { 8 }).unwrap(), 90) };
         // Strong edges (sparse, so tables matter), entries, roots
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); NODES];
         for out in &mut edges {
@@ -574,7 +574,7 @@ brand!(ProbedB = for<'heap, 'scope> Probed<'heap, 'scope>);
 #[test]
 fn tracer_reports_young() {
     let probed = || PROBED.each_ref().map(|n| n.load(Ordering::Relaxed));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 11) };
     heap.collect();
     let holder = heap.scope_shared(|m| {
         let h = m.alloc(Probed { probe: Slot::default() });
@@ -598,7 +598,7 @@ fn tracer_reports_young() {
 #[test]
 fn young_collections_rely_on_insert_sticks() {
     let mut world = World::new(3);
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 12) };
     heap.collect();
     let (table, holder) = heap.scope_shared(|m| {
         let t = map(m);
@@ -667,7 +667,7 @@ fn old_objects_skipped_by_young_collections_stay() {
     const PER_ROUND: usize = if cfg!(miri) { 20 } else { 2_000 };
     for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
         let mut world = World::new(ROUNDS * PER_ROUND);
-        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 13) };
         heap.set_young_evacuation(mode);
         heap.collect();
         let holder = heap.scope_shared(|m| m.global::<BagHolderB>(m.alloc(BagHolder { bag: Slot::default() })));

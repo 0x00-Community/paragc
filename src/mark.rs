@@ -13,21 +13,26 @@
 //!
 //! During evacuation each collector thread has a copy buffer: it bump-allocates in the holes of target blocks and copies each moved object whole;
 //! the new copy is marked with this round (including line marks and start bits). Target blocks come first from the "can move into" queue (non-candidate blocks unused since sweeping), otherwise new blocks are opened.
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::num::{NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroIsize, NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+#[cfg(feature = "std")]
+use std::collections::HashMap;
 
-use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::{Backoff, CachePadded};
 
 use crate::bump::Bump;
 use crate::handle::{RawSlot, RootTable};
 use crate::layout::{Block, Claim, Header, SOLO_BUDGET};
 use crate::pages::Pages;
+use crate::queue::{Injector, Steal, Stealer, Worker};
 use crate::sync::{PerWorker, SegVec, Team};
 use crate::types::{Description, Types};
 use crate::{Handle, HandleSlot, ScopeLocal, Slot, WordSlot};
@@ -214,6 +219,7 @@ pub enum Mode<'t> {
     /// The holder died by reference count: the target (for slots, the one last counted) is handed over for a decrement, and nothing is marked
     Release(&'t mut Vec<usize>),
     /// Notes the target's header; nothing in the heap changes ([`crate::Heap::snapshot`])
+    #[cfg_attr(not(feature = "std"), expect(dead_code, reason = "for snapshots, which are there with `std`"))]
     List(&'t mut Vec<*const Header>),
     /// The whole heap is mapped this many bytes further on than when it was written: rewrites the edge, and does not look at the target, whose own turn comes
     #[cfg_attr(any(not(filed), miri), expect(dead_code, reason = "only asked for heaps in files"))]
@@ -703,6 +709,10 @@ each! {
     out [T: Trace] Vec<T> => |s| s, |m| m;
     out [T: Trace] VecDeque<T> => |s| s, |m| m;
     out [K: Send + Sync, T: Trace] BTreeMap<K, T> => |s| s.values(), |m| m.values_mut();
+}
+
+#[cfg(feature = "std")]
+each! {
     out [K: Send + Sync, T: Trace, H: Send + Sync] HashMap<K, T, H> => |s| s.values(), |m| m.values_mut();
 }
 

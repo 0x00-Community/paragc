@@ -13,7 +13,7 @@
 
 [![Heap](https://img.shields.io/badge/heap-mark--region%20%C2%B7%20evacuating-8A2BE2?style=flat-square)](#-how-it-works)
 [![Mark](https://img.shields.io/badge/mark-parallel%20%C2%B7%20work%20stealing-262D3A?style=flat-square)](#-how-it-works)
-[![std](https://img.shields.io/badge/std-required-283272?style=flat-square)](#-rules)
+[![std](https://img.shields.io/badge/std-optional-283272?style=flat-square)](#-rules)
 
 **🇺🇸 English** · [🇨🇳 简体中文](README.zh-CN.md) · [📖 The paragc book](https://paragc.app238.com)
 
@@ -217,7 +217,9 @@ Work-stealing deques and backoff come from [crossbeam](https://github.com/crossb
 - A `Weak` does not keep its object alive: a young object with only weak references is cleared by the next young collection, an old one by the next full collection. Reading takes a `Scope` of its heap (`m.upgrade(&weak)`).
 - A `Fat` is made with `Scope::fat` and read with `Scope::thin`, in a scope of the heap its object is in; the object has to be kept alive there.
 - A root released while a collection is running may keep its object alive until the next one.
-- `std` only.
+- `std` is a feature, on by default. Without it (`default-features = false`) the crate needs `core`, `alloc` and pointer-sized and 64-bit atomics, and has the whole collector, but the calling thread does all the
+  work, memory comes from the program's allocator, and a panic in a destructor or while tracing cannot be caught: one in a destructor ends the program. What it lacks: collector threads, heaps in files (`Segment`, `dump`, `save`, `open`), `snapshot`,
+  `SuEdge::Growth`, and `Heap::new`, which takes a random number for the heap: use `Heap::numbered`.
 
 ## ✅ Verification
 

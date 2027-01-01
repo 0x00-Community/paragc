@@ -8,6 +8,10 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(mapped)");
     println!("cargo::rustc-check-cfg=cfg(filed)");
     println!("cargo::rustc-check-cfg=cfg(paragc_share_all)");
+    // Without `std` memory comes from the allocator
+    if std::env::var_os("CARGO_FEATURE_STD").is_none() {
+        return;
+    }
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     // A heap is one stretch of memory
     if ["linux", "macos", "windows"].contains(&&*os) {

@@ -35,7 +35,7 @@ fn counted(heap: &mut Heap<'_>) -> Arc<AtomicUsize> {
 
 #[test]
 fn due_calls_the_hook_once() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         let calls = counted(&mut heap);
         heap.set_collect_threshold(Some(THRESHOLD));
         heap.scope(|s| garbage(s, 4 * MIB));
@@ -45,7 +45,7 @@ fn due_calls_the_hook_once() {
 
 #[test]
 fn every_collection_arms_it_again() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 2, |mut heap| {
         let calls = counted(&mut heap);
         heap.set_collect_threshold(Some(THRESHOLD));
         heap.scope(|s| garbage(s, 4 * MIB));
@@ -59,7 +59,7 @@ fn every_collection_arms_it_again() {
 
 #[test]
 fn collecting_inside_the_scope_arms_it_again() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 3, |mut heap| {
         let calls = counted(&mut heap);
         heap.set_collect_threshold(Some(THRESHOLD));
         heap.scope(|s| {
@@ -75,7 +75,7 @@ fn collecting_inside_the_scope_arms_it_again() {
 
 #[test]
 fn collect_if_needed_follows_the_threshold() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 4, |mut heap| {
         heap.set_collect_threshold(Some(THRESHOLD));
         heap.scope(|s| garbage(s, 2 * MIB));
         assert!(heap.collect_if_needed());
@@ -87,7 +87,7 @@ fn collect_if_needed_follows_the_threshold() {
 
 #[test]
 fn the_growth_policy_without_a_threshold() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 5, |mut heap| {
         let calls = counted(&mut heap);
         let due = heap.collect_threshold();
         heap.scope(|s| {
@@ -102,7 +102,7 @@ fn the_growth_policy_without_a_threshold() {
 
 #[test]
 fn a_large_object_counts() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 6, |mut heap| {
         let calls = counted(&mut heap);
         heap.set_collect_threshold(Some(THRESHOLD));
         heap.scope(|s| {
@@ -114,7 +114,7 @@ fn a_large_object_counts() {
 
 #[test]
 fn a_request_calls_the_hook_once_per_round() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 7, |mut heap| {
         let calls = counted(&mut heap);
         assert!(heap.request_collect());
         assert!(!heap.request_collect(), "already asked this round");
@@ -127,7 +127,7 @@ fn a_request_calls_the_hook_once_per_round() {
 
 #[test]
 fn no_hook_no_call() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 8, |mut heap| {
         heap.set_collect_threshold(Some(THRESHOLD));
         heap.scope(|s| garbage(s, 4 * MIB));
         assert!(!heap.request_collect());

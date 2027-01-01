@@ -10,6 +10,7 @@ use paragc::{Heap, ScopeGlobal, Slot, Trace, Tracer, brand};
 const THREADS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 const FANOUT: usize = 160;
 /// Collections in which another thread may come too late to find work
+#[cfg(feature = "std")]
 const TRIES: usize = 50;
 /// In [`Seen`], the thread that called
 const CALLER: u64 = 1;
@@ -60,7 +61,7 @@ brand!(NodeB = for<'heap, 'scope> Node<'heap, 'scope>);
 /// Marks a tree of `FANOUT` × `leaves` objects concurrently, then lets go of `gone` leaves of each branch, or of the branches (`None`), and has them released by count. The threads that marked and that released.
 fn threads_of(leaves: usize, gone: Option<usize>) -> [u64; 2] {
     let w = Witness::default();
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         let root: ScopeGlobal<'_, '_, NodeB> = heap.scope_shared(|s| {
             let branch = || {
                 let out = (0..leaves).map(|_| s.alloc(Node { witness: w.clone(), out: vec![] }).into()).collect();
@@ -102,6 +103,7 @@ fn little_to_release_in_a_large_heap_stays_on_the_calling_thread() {
     }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn a_large_heap_is_shared_out() {
     let mut most = [0, 0];
@@ -127,7 +129,7 @@ fn started(from: usize) -> usize {
 fn threads_start_when_there_is_work_for_them() {
     const MOST: usize = 6;
     let w = Witness::default();
-    Heap::new(NonZeroUsize::new(MOST).unwrap(), |mut heap| {
+    Heap::numbered(NonZeroUsize::new(MOST).unwrap(), 2, |mut heap| {
         for _ in 0..3 {
             heap.scope_shared(|s| _ = s.alloc(Node { witness: w.clone(), out: vec![] }));
             heap.mark_concurrently();

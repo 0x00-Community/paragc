@@ -1,19 +1,18 @@
 //! Where the memory of a heap comes from and goes back to: [`Pages`], one per heap, together with the table of the types stored in it.
+#[cfg(any(not(mapped), miri))]
+use alloc::alloc::{alloc, dealloc};
+use alloc::sync::Arc;
+use core::alloc::Layout;
 use core::ptr::NonNull;
 #[cfg(all(mapped, not(miri)))]
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::alloc::Layout;
-#[cfg(any(not(mapped), miri))]
-use std::alloc::{alloc, dealloc};
 #[cfg(all(filed, not(miri)))]
 use std::io;
-use std::sync::Arc;
-
-#[cfg(all(mapped, not(miri)))]
-use crossbeam_deque::{Injector, Steal};
 
 use crate::layout::BLOCK;
+#[cfg(all(mapped, not(miri)))]
+use crate::queue::{Injector, Steal};
 #[cfg(all(mapped, not(miri)))]
 use crate::segment::Segment;
 use crate::sync::Memory;
@@ -83,7 +82,7 @@ impl Pages {
 
     /// A block: [`BLOCK`] bytes aligned to their size, with any contents.
     pub fn take(&self) -> NonNull<u8> {
-        let block = self.take_block().unwrap_or_else(|| std::alloc::handle_alloc_error(core::alloc::Layout::new::<[u8; BLOCK]>()));
+        let block = self.take_block().unwrap_or_else(|| alloc::alloc::handle_alloc_error(core::alloc::Layout::new::<[u8; BLOCK]>()));
         self.held.fetch_add(1, Ordering::Relaxed);
         block
     }
@@ -111,13 +110,13 @@ impl Pages {
 }
 
 #[cfg(all(mapped, not(miri)))]
-struct Used(Box<[AtomicU64]>);
+struct Used(alloc::boxed::Box<[AtomicU64]>);
 
 #[cfg(all(mapped, not(miri)))]
 impl Default for Used {
     fn default() -> Self {
         // SAFETY: all zeros is a valid AtomicU64
-        let words: Box<[AtomicU64]> = unsafe { Box::new_zeroed_slice(Segment::MOST / CHUNK).assume_init() };
+        let words: alloc::boxed::Box<[AtomicU64]> = unsafe { alloc::boxed::Box::new_zeroed_slice(Segment::MOST / CHUNK).assume_init() };
         words[0].store(RESERVED, Ordering::Relaxed);
         Self(words)
     }
@@ -196,7 +195,7 @@ impl Pages {
 
     /// In memory of its own.
     pub fn anonymous(id: u32) -> Self {
-        Self::new(Segment::anonymous(id).unwrap_or_else(|_| std::alloc::handle_alloc_error(Layout::new::<[u8; BLOCK]>())))
+        Self::new(Segment::anonymous(id).unwrap_or_else(|_| alloc::alloc::handle_alloc_error(Layout::new::<[u8; BLOCK]>())))
     }
 
     /// The memory has a heap in it already, whose `runs` of blocks (the first, and how many) are in use, all before block `end`; `held` of the blocks are objects'. False when two of them overlap or one is somewhere else.
@@ -403,7 +402,7 @@ impl Memory for Arc<Pages> {
 
     fn take(&self, layout: Layout) -> NonNull<u8> {
         // Not among the blocks held: what the collector needs for itself is not what the program takes
-        self.claim_run(layout.size().div_ceil(BLOCK)).unwrap_or_else(|| std::alloc::handle_alloc_error(layout))
+        self.claim_run(layout.size().div_ceil(BLOCK)).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout))
     }
 
     unsafe fn give(&self, p: NonNull<u8>, layout: Layout) {
