@@ -213,6 +213,8 @@ pub struct Stats {
     pub large: usize,
     /// Bytes charged with [`Scope::charge_external`] now
     pub external: usize,
+    /// Bytes charged with [`Scope::charge_held`] now
+    pub held: usize,
     /// Storage units in use now ([`Heap::su_current`])
     pub su: SuUsage,
     pub collections: u64,
@@ -678,6 +680,11 @@ impl<'heap> Heap<'heap> {
         self.units.footprint().external()
     }
 
+    /// As [`Heap::external`], for [`Heap::charge_held`].
+    pub fn held(&self) -> usize {
+        self.units.footprint().held()
+    }
+
     /// Charge `bytes` that an object of this heap owns outside it (a buffer's bytes): they count like a large object made now — in [`Heap::used`], against the
     /// limit and towards the next collection — until the returned charge is dropped. Dropping it (on any thread, also after the heap is gone) gives them back;
     /// keep it with the memory, so that finalizing the object gives the bytes back with it.
@@ -803,6 +810,7 @@ impl<'heap> Heap<'heap> {
             blocks: self.blocks.len(),
             large: self.large.len(),
             external: self.external(),
+            held: self.held(),
             su: self.su_current(),
             collections: self.collections,
             young_collections: self.young_collections,
@@ -1490,6 +1498,11 @@ impl<'heap> Scope<'heap, '_> {
     /// [`Heap::external`] from inside a scope.
     pub fn external(&self) -> usize {
         self.heap().external()
+    }
+
+    /// [`Heap::held`] from inside a scope.
+    pub fn held(&self) -> usize {
+        self.heap().held()
     }
 
     /// [`Heap::request_collect`] from inside a scope.
