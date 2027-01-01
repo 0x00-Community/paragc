@@ -118,14 +118,14 @@ fn a_large_heap_is_shared_out() {
 }
 
 /// The numbers of the collector threads there are now, in this test's heap: the others have fewer than `from`.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "std", target_os = "linux"))]
 fn started(from: usize) -> usize {
     let names = std::fs::read_dir("/proc/self/task").unwrap().filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok());
     names.filter_map(|n| n.trim().strip_prefix("paragc-")?.parse::<usize>().ok()).filter(|&n| n >= from).count()
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "std", target_os = "linux"))]
 fn threads_start_when_there_is_work_for_them() {
     const MOST: usize = 6;
     let w = Witness::default();
