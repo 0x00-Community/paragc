@@ -77,7 +77,7 @@ fn count(n: u64) -> usize {
 fn weak_does_not_keep_alive() {
     const N: u64 = if cfg!(miri) { 200 } else { 20_000 };
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 1) };
     let (keep, weak) = items(&heap, &drops, N, |v| v % 2 == 0);
     heap.collect();
     assert_eq!(drops.load(Ordering::Relaxed), count(N / 2));
@@ -96,7 +96,7 @@ fn weak_follows_evacuation() {
     const N: u64 = if cfg!(miri) { 4_000 } else { 64_000 };
     const KEEP_EVERY: u64 = 16;
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 2) };
     let (keep, weak) = items(&heap, &drops, N, |v| v.is_multiple_of(KEEP_EVERY));
     heap.collect();
     let discarded = count(N - N / KEEP_EVERY);
@@ -125,7 +125,7 @@ fn young_collection_clears_young_targets() {
     const N: u64 = if cfg!(miri) { 300 } else { 30_000 };
     for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 3) };
         heap.set_young_evacuation(mode);
         let (old_keep, old_weak) = items(&heap, &drops, N, |_| true);
         heap.collect();
@@ -148,7 +148,7 @@ fn young_collection_clears_young_targets() {
 fn weak_targets_wait_for_tracing() {
     let drops = Arc::new(AtomicUsize::new(0));
     let other = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 4) };
     let holders: [ScopeGlobal<'_, '_, HolderB>; 2] = heap.scope_shared(|m| {
         [&drops, &other].map(|d| {
             let item = m.alloc(Item { value: 7, tag: Counted(d.clone()) });
@@ -177,7 +177,7 @@ fn weak_targets_wait_for_tracing() {
 #[test]
 fn upgrade_during_concurrent_marking_keeps_target() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 5) };
     let (keep, weak) = items(&heap, &drops, 2, |_| true);
     let holder: ScopeGlobal<'_, '_, HolderB> = heap.scope_shared(|m| m.global(m.alloc(Holder { item: Slot::default(), weak: Vec::new() })));
     heap.collect();
@@ -204,7 +204,7 @@ fn weak_inside_heap_objects() {
     const N: u64 = if cfg!(miri) { 100 } else { 5_000 };
     const ROUNDS: usize = if cfg!(miri) { 2 } else { 10 };
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 6) };
     let (keep, outside) = items(&heap, &drops, N, |v| v % 2 == 0);
     let total = || -> u64 { (0..N).filter(|v| v % 2 == 0).sum() };
     for _ in 0..ROUNDS {
@@ -233,7 +233,7 @@ fn weak_churn_while_marking_concurrently() {
     const PER_ROUND: u64 = if cfg!(miri) { 50 } else { 3_000 };
     const ROUNDS: usize = if cfg!(miri) { 2 } else { 8 };
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 7) };
     let holders: Vec<ScopeGlobal<'_, '_, HolderB>> = heap.scope_shared(|m| (0..THREADS_M).map(|_| m.global(m.alloc(Holder { item: Slot::default(), weak: Vec::new() }))).collect());
     let mut weak: Vec<Vec<(u64, Weak<'_, ItemB>)>> = (0..THREADS_M).map(|_| Vec::new()).collect();
     let mut made = 0usize;

@@ -13,17 +13,17 @@
 #[path = "image.rs"]
 mod image;
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::alloc::Layout;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::Arc;
 
-use crossbeam_deque::{Injector, Steal};
 use crossbeam_utils::CachePadded;
 
 use crate::Handle;
@@ -32,12 +32,14 @@ use crate::handle::{Invariant, LOGGED, REMEMBERED, RawSlot, RootTable, Tag};
 use crate::layout::{BLOCK, Block, EVACUATE_LIVE, EVACUATE_MAX, EVACUATE_MIN, FRAG_DEN, FRAG_NUM, GRANULE, GROWTH, HEADER, Header, LARGE, LINE, MAX_EPOCH, MAX_OBJECT, MIN_SPARE_BLOCKS, MIN_TRIGGER, OVERFLOW_TRIES, WARM_CYCLES, YOUNG_COPY_DEN, YOUNG_COPY_NUM, YOUNG_PER_FULL, YOUNG_PER_FULL_RC};
 use crate::mark::Marking;
 use crate::pages::Pages;
+use crate::queue::{Injector, Steal};
 #[cfg(all(mapped, not(miri)))]
 use crate::segment::Segment;
+#[cfg(feature = "std")]
 use crate::snapshot::Snapshot;
 use crate::storageunit::{ExternalCharge, Footprint, StorageUnits, SuEvent, SuTrigger, SuUsage};
 use crate::sweep::{Large, Outcome, Releaser, Sweeper};
-use crate::sync::{Bell, Panics, Pool, SegVec, drain};
+use crate::sync::{Bell, Panics, Pool, SegVec, and_then, drain};
 use crate::types::TypeInfo;
 use crate::{ScopeLocal, Trace};
 
@@ -232,12 +234,20 @@ pub enum CollectionKind {
 impl Heap<'_> {
     /// A new heap that collects with at most `threads` threads, with a brand of its own: everything made in it carries `'heap`, so nothing of it can be used
     /// with any other heap (checked at compile time). The heap is the outermost scope and lives for the closure.
+    #[cfg(feature = "std")]
     #[expect(clippy::new_ret_no_self, reason = "the heap lives in the closure, so its brand cannot escape")]
     pub fn new<R>(threads: NonZeroUsize, f: impl for<'heap> FnOnce(Heap<'heap>) -> R) -> R {
         f(Heap::build(threads, Pages::anonymous(Self::any_id())))
     }
 
+    /// As [`Heap::new`], with a number chosen for it. By this number pointers from other heaps ([`crate::Fat`]) name it, so heaps that know of each other need different ones, and so
+    /// does a heap made after one whose pointers are still around. Without the feature `std`, which has something random to take one from, every heap is made with its number.
+    pub fn numbered<R>(threads: NonZeroUsize, id: u32, f: impl for<'heap> FnOnce(Heap<'heap>) -> R) -> R {
+        f(Heap::build(threads, Pages::anonymous(id)))
+    }
+
     /// A number for a heap whose maker did not choose one.
+    #[cfg(feature = "std")]
     fn any_id() -> u32 {
         let seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0);
         #[expect(clippy::cast_possible_truncation, reason = "any 32 bits will do")]
@@ -268,8 +278,17 @@ impl Heap<'_> {
     /// # Safety
     /// No two heaps alive at the same time may share a brand while objects of one could be handed to the other: the brand is what keeps a
     /// [`ScopeLocal`] of one heap out of the other's objects.
+    #[cfg(feature = "std")]
     pub unsafe fn new_unchecked(threads: NonZeroUsize) -> Self {
         Self::build(threads, Pages::anonymous(Self::any_id()))
+    }
+
+    /// As [`Heap::numbered`], with a brand the caller picks.
+    ///
+    /// # Safety
+    /// As for [`Heap::new_unchecked`]: no two heaps alive at the same time may share a brand while objects of one could be handed to the other.
+    pub unsafe fn numbered_unchecked(threads: NonZeroUsize, id: u32) -> Self {
+        Self::build(threads, Pages::anonymous(id))
     }
 
     /// As [`Heap::new_in`], with a brand the caller picks.
@@ -479,9 +498,7 @@ impl<'heap> Heap<'heap> {
 
     /// Does `work`, then `after` whether `work` panicked or not.
     fn and_then<R>(&mut self, work: impl FnOnce(&mut Self) -> R, after: impl FnOnce(&mut Self)) -> R {
-        let done = catch_unwind(AssertUnwindSafe(|| work(self)));
-        after(self);
-        done.unwrap_or_else(|e| resume_unwind(e))
+        and_then(self, work, after)
     }
 
     /// The next round's epoch.
@@ -981,6 +998,7 @@ impl<'heap> Heap<'heap> {
 
     /// Collect, then list what is alive: every object, what it holds and what the roots are, to see where memory went and why it stays. Nothing else runs in the heap
     /// meanwhile, and a round of concurrent marking under way is finished first.
+    #[cfg(feature = "std")]
     pub fn snapshot(&mut self) -> Snapshot {
         // Garbage made during a concurrent round outlives it, and would count without being listed
         if *self.marking.get_mut() != 0 {
@@ -1202,10 +1220,7 @@ impl Drop for Heap<'_> {
             // SAFETY: from Box::into_raw
             drop(unsafe { Box::from_raw(spare) });
         }
-        // A second panic would end the process
-        if !std::thread::panicking() {
-            self.panics.raise();
-        }
+        self.panics.raise_at_end();
     }
 }
 
@@ -1531,6 +1546,7 @@ impl<'heap> Scope<'heap, '_> {
     }
 
     /// [`Heap::snapshot`] from inside the scope.
+    #[cfg(feature = "std")]
     pub fn snapshot(&mut self) -> Snapshot {
         self.collecting(Heap::snapshot)
     }
@@ -1601,7 +1617,7 @@ impl<'heap> Scope<'heap, '_> {
     fn alloc_with<'s, T: Trace + 's>(&'s self, value: T, tail: usize, fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> ScopeLocal<'heap, 's, T> {
         match self.try_alloc_with(value, tail, fill) {
             Ok(gc) => gc,
-            Err(AllocError::OutOfMemory { bytes }) => std::alloc::handle_alloc_error(Layout::from_size_align(bytes, GRANULE).expect("at most MAX_OBJECT")),
+            Err(AllocError::OutOfMemory { bytes }) => alloc::alloc::handle_alloc_error(Layout::from_size_align(bytes, GRANULE).expect("at most MAX_OBJECT")),
             Err(e @ AllocError::TooLarge { .. }) => panic!("{e}"),
         }
     }
@@ -1687,6 +1703,6 @@ impl Scope<'_, '_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 #[path = "../tests/unit/heap.rs"]
 mod tests;

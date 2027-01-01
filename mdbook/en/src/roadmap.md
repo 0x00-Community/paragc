@@ -18,6 +18,7 @@
 | 0.9.0 | a heap is one `Segment`, which can be a file: `Heap::dump`, `Heap::save`, `Heap::open`; numbers for types in object headers, which are 16 bytes now; `Fat`, a pointer from outside the heap. Gone: cross-heaps and everything of the `crossheap` feature, `Far` and group collections, notification of cleared weak references |
 | 0.9.1 | Windows: a heap is one stretch of memory there too, taken and given back as needed; heaps in files are still for Linux and macOS |
 | 0.9.2 | functable is no longer a dependency; a hook on storage units that is taken away and set again under its number is called after the others, no longer at its former place |
+| 0.9.3 | The collector needs `core` and `alloc` only; threads, heaps in files, snapshots and `SuEdge::Growth` are behind the feature `std`, on by default. `Heap::numbered` makes a heap with a number of the caller's |
 
 ## Next
 

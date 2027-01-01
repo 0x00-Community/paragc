@@ -63,7 +63,7 @@ fn handles_stay_while_objects_move() {
     const KEEP_EVERY: u64 = 16;
     for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 1) };
         heap.set_young_evacuation(mode);
         let keep = heap.scope_shared(|m| {
             let items = (0..N).map(|value| m.alloc_handle(Item { value, tag: Counted(drops.clone()) })).filter(|h| h.value.is_multiple_of(KEEP_EVERY)).collect();
@@ -92,7 +92,7 @@ fn handles_stay_while_objects_move() {
 fn old_objects_hold_young_handles_without_barrier() {
     for mode in [YoungEvacuation::Off, YoungEvacuation::SkipRemembered, YoungEvacuation::Full] {
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+        let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 2) };
         heap.set_young_evacuation(mode);
         let holder: ScopeGlobal<'_, '_, HolderB> = heap.scope_shared(|m| m.global(m.alloc(Holder { item: HandleSlot::default() })));
         heap.collect();
@@ -111,7 +111,7 @@ fn old_objects_hold_young_handles_without_barrier() {
 fn dead_entries_are_reused() {
     const N: u64 = 1_000;
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 3) };
     let ids = |heap: &Heap<'static>| -> (ScopeGlobal<'static, 'static, KeepB>, HashSet<usize>) {
         heap.scope_shared(|m| {
             let items: Vec<_> = (0..N).map(|value| m.alloc_handle(Item { value, tag: Counted(drops.clone()) })).collect();
@@ -131,7 +131,7 @@ fn dead_entries_are_reused() {
 #[test]
 fn concurrent_marking_keeps_moved_handles() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 4) };
     let (a, b): (ScopeGlobal<'_, '_, HolderB>, ScopeGlobal<'_, '_, HolderB>) = heap.scope_shared(|m| {
         let item = m.alloc_handle(Item { value: 5, tag: Counted(drops.clone()) });
         (m.global(m.alloc(Holder { item: item.into() })), m.global(m.alloc(Holder { item: HandleSlot::default() })))
@@ -156,7 +156,7 @@ fn concurrent_marking_keeps_moved_handles() {
 #[test]
 fn ids_turn_back_into_handles() {
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut heap = unsafe { Heap::new_unchecked(THREADS) };
+    let mut heap = unsafe { Heap::numbered_unchecked(THREADS, 5) };
     let (keep, id): (ScopeGlobal<'_, '_, KeepB>, usize) = heap.scope_shared(|m| {
         let h = m.alloc_handle(Item { value: 9, tag: Counted(drops.clone()) });
         (m.global(m.alloc(Keep { items: vec![h] })), h.id())

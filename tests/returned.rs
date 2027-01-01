@@ -1,5 +1,6 @@
 //! Memory a heap no longer needs goes back to the system: blocks freed by a collection past the ones kept for reuse, and all its blocks when the heap is dropped.
 //! One test in its own binary, so that no other heap changes what the process holds while it measures.
+#![cfg(feature = "std")]
 #![cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use std::num::NonZeroUsize;
 
@@ -42,7 +43,7 @@ fn mib(bytes: usize) -> usize {
 #[test]
 fn memory_the_heap_no_longer_needs_goes_back_to_the_system() {
     let (rss_before, charged_before) = held();
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         heap.scope(|s| {
             for _ in 0..(256 * MIB) / 72 {
                 let _ = s.alloc(Words([7; 8]));

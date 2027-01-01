@@ -1,4 +1,5 @@
 //! Heaps in files, and pointers between heaps.
+#![cfg(feature = "std")]
 #![cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;

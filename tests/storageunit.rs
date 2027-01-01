@@ -2,8 +2,10 @@
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(feature = "std")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+#[cfg(feature = "std")]
 use std::time::Duration;
 
 use paragc::{BYTES_PER_SU, Heap, Scope, ScopeGlobal, SuEdge, SuEvent, SuMeasure, SuTrigger, SuUsage, Trace, Tracer, brand};
@@ -12,6 +14,7 @@ const THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 const SU: usize = BYTES_PER_SU;
 /// An object of [`Words`] with its header
 const OBJECT: usize = 128;
+#[cfg(feature = "std")]
 const LONG: Duration = Duration::from_secs(600);
 
 struct Words(#[expect(dead_code, reason = "the words only take room")] [u8; 64]);
@@ -67,7 +70,7 @@ fn totals(told: &mut Told) -> Vec<usize> {
 
 #[test]
 fn units_round_up() {
-    Heap::new(THREADS, |heap| {
+    Heap::numbered(THREADS, 1, |heap| {
         assert_eq!(heap.su_current(), SuUsage::default(), "an empty heap takes nothing");
         let mut charge = heap.charge_external(1);
         assert_eq!(heap.su_current(), SuUsage { total: 1, effective: 1 }, "a unit begun counts");
@@ -82,7 +85,7 @@ fn units_round_up() {
 
 #[test]
 fn fragmentation_is_in_the_total_and_not_in_the_effective_measure() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 2, |mut heap| {
         heap.set_young_evacuation(paragc::YoungEvacuation::Off);
         let mut each = 0;
         let kept = heap.scope(|s| {
@@ -108,7 +111,7 @@ fn fragmentation_is_in_the_total_and_not_in_the_effective_measure() {
 
 #[test]
 fn large_objects_count_in_both_until_they_die() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 3, |mut heap| {
         heap.scope(|s| {
             let _ = s.alloc_tail(Words([0; 64]), 4 * SU, |t| t.fill(MaybeUninit::new(0)));
             assert_eq!(s.su_current(), SuUsage { total: 5, effective: 5 });
@@ -120,7 +123,7 @@ fn large_objects_count_in_both_until_they_die() {
 
 #[test]
 fn shared_scopes_count_what_every_thread_made() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 4, |mut heap| {
         let each = heap.scope(|s| {
             fill(s, 1, |_| false);
             s.effective()
@@ -138,7 +141,7 @@ fn shared_scopes_count_what_every_thread_made() {
 
 #[test]
 fn rising_is_told_once_per_crossing() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 5, |mut heap| {
         let mut told = watched(&mut heap, 7, SuMeasure::Total, SuEdge::Rising, 3);
         let base = heap.charge_external(2 * SU);
         assert!(totals(&mut told).is_empty(), "two units are below three");
@@ -157,7 +160,7 @@ fn rising_is_told_once_per_crossing() {
 
 #[test]
 fn falling_is_told_once_per_crossing() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 6, |mut heap| {
         let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Falling, 3);
         let two = heap.charge_external(2 * SU);
         heap.sweep_concurrently();
@@ -176,7 +179,7 @@ fn falling_is_told_once_per_crossing() {
 
 #[test]
 fn a_collection_makes_usage_fall() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 7, |mut heap| {
         let mut total = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Falling, 20);
         let mut effective = watched(&mut heap, 1, SuMeasure::Effective, SuEdge::Falling, 20);
         let mut rising = watched(&mut heap, 2, SuMeasure::Effective, SuEdge::Rising, 20);
@@ -190,9 +193,10 @@ fn a_collection_makes_usage_fall() {
     });
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn growth_is_told_when_it_is_fast() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 8, |mut heap| {
         let _idle = heap.charge_external(10 * SU);
         let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Growth { within: LONG }, 4);
         let _a = heap.charge_external(3 * SU);
@@ -206,10 +210,11 @@ fn growth_is_told_when_it_is_fast() {
     });
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn slow_growth_and_one_big_step_after_a_pause() {
     const WITHIN: Duration = Duration::from_millis(16);
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 9, |mut heap| {
         let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Growth { within: WITHIN }, 4);
         let mut held = Vec::new();
         for _ in 0..5 {
@@ -224,7 +229,7 @@ fn slow_growth_and_one_big_step_after_a_pause() {
 
 #[test]
 fn levels_move_and_hooks_are_replaced_and_turned_off() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 10, |mut heap| {
         let mut first = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
         let mut other = watched(&mut heap, 2, SuMeasure::Total, SuEdge::Rising, 2);
         let mut second = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
@@ -243,9 +248,10 @@ fn levels_move_and_hooks_are_replaced_and_turned_off() {
     });
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn threads_that_cross_together_make_one_call() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 11, |mut heap| {
         let calls = Arc::new(AtomicUsize::new(0));
         for (watch, edge) in [SuEdge::Rising, SuEdge::Growth { within: LONG }].into_iter().enumerate() {
             let calls = Arc::clone(&calls);
@@ -264,7 +270,7 @@ fn threads_that_cross_together_make_one_call() {
 #[test]
 fn hooks_own_what_they_captured() {
     let held = Arc::new(());
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 12, |mut heap| {
         let kept = Arc::clone(&held);
         let trigger = SuTrigger { measure: SuMeasure::Total, edge: SuEdge::Rising };
         heap.watch_su(0, trigger, &[level(1)], move |_| assert_eq!(Arc::strong_count(&kept), 2));
@@ -276,7 +282,7 @@ fn hooks_own_what_they_captured() {
 
 /// Keeps 32 units, collects (young, or up to the lazy sweep of a full collection), and makes 32 more under a level of 48.
 fn rising_after(young: bool) {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 13, |mut heap| {
         let objects = |s: &Scope<'_, '_>, su: usize| su * SU / s.effective();
         let count = heap.scope(|s| {
             fill(s, 1, |_| false);
@@ -308,7 +314,7 @@ fn rising_while_sweeping_lazily() {
 
 #[test]
 fn a_large_object_rises_too() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 14, |mut heap| {
         let mut told = watched(&mut heap, 0, SuMeasure::Total, SuEdge::Rising, 16);
         heap.scope(|s| {
             let _ = s.alloc_tail(Words([0; 64]), 8 * SU, |t| t.fill(MaybeUninit::new(0)));
@@ -321,7 +327,7 @@ fn a_large_object_rises_too() {
 
 #[test]
 fn total_drops_when_blocks_go_back() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 15, |mut heap| {
         heap.scope(|s| drop(fill(s, 40_000, |_| false)));
         let before = heap.su_current().total;
         heap.shrink();
@@ -343,7 +349,7 @@ fn take<T>(told: &Receiver<T>) -> Vec<T> {
 
 #[test]
 fn each_level_of_a_hook_is_told_apart() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 16, |mut heap| {
         let told = leveled(&mut heap, SuEdge::Rising, &[2, 4, 8]);
         let one = heap.charge_external(SU);
         assert_eq!(take(&told), [], "below all of them");
@@ -359,9 +365,10 @@ fn each_level_of_a_hook_is_told_apart() {
     });
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn levels_fall_and_grow_apart_too() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 17, |mut heap| {
         let falling = leveled(&mut heap, SuEdge::Falling, &[6, 3]);
         let mut charge = heap.charge_external(7 * SU);
         charge.release(3 * SU);
@@ -381,7 +388,7 @@ fn levels_fall_and_grow_apart_too() {
 
 #[test]
 fn one_level_moves_and_the_others_stay() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 18, |mut heap| {
         let told = leveled(&mut heap, SuEdge::Rising, &[2, 4]);
         let _a = heap.charge_external(2 * SU);
         assert_eq!(take(&told), [(0, 2)]);
@@ -403,7 +410,7 @@ fn one_level_moves_and_the_others_stay() {
 
 #[test]
 fn a_hook_taken_away_is_dropped_and_silent() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 19, |mut heap| {
         let mut gone = watched(&mut heap, 1, SuMeasure::Total, SuEdge::Rising, 2);
         let mut stays = watched(&mut heap, 2, SuMeasure::Total, SuEdge::Rising, 2);
         assert!(heap.unwatch_su(1));

@@ -45,7 +45,7 @@ fn sum<'heap, 'scope>(n: Option<paragc::ScopeLocal<'heap, 'scope, Node<'heap, 's
 fn collect_inside_a_scope() {
     const LEN: u64 = if cfg!(miri) { 200 } else { 20_000 };
     let drops = Arc::new(AtomicUsize::new(0));
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         heap.scope(|s| {
             let list = {
                 let mut head = None;
@@ -71,7 +71,7 @@ fn carry_out_between_inner_scopes() {
     const ROUNDS: u64 = 8;
     const PER: u64 = if cfg!(miri) { 50 } else { 2_000 };
     let drops = Arc::new(AtomicUsize::new(0));
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 2, |mut heap| {
         heap.scope(|outer| {
             let mut kept: Vec<ScopeGlobal<'_, '_, NodeB>> = Vec::new();
             for round in 0..ROUNDS {
@@ -102,7 +102,7 @@ fn carry_out_between_inner_scopes() {
 #[test]
 #[should_panic(expected = "a shared scope cannot collect")]
 fn collecting_in_a_shared_scope_is_refused() {
-    Heap::new(THREADS, |heap| {
+    Heap::numbered(THREADS, 3, |heap| {
         heap.scope_shared(|s| {
             let _ = s.alloc(Node { value: 0, next: None.into(), tag: Counted(Arc::default()) });
             s.collect();

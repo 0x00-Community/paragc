@@ -18,6 +18,7 @@
 | 0.9.0 | 一个堆就是一个 `Segment`，可以是文件：`Heap::dump`、`Heap::save`、`Heap::open`；对象头里存类型编号，头缩到 16 字节；`Fat`：从堆外指向对象的指针。去掉：跨堆与 `crossheap` feature 的全部内容、`Far` 与一起回收、弱引用清空通知 |
 | 0.9.1 | Windows：堆也是一整段内存，按需取用和归还；文件里的堆仍只支持 Linux 与 macOS |
 | 0.9.2 | 不再依赖 functable；存储单元的钩子取消后用原编号重设，会排在其他钩子之后调用，不再回到原位 |
+| 0.9.3 | 回收器只需要 `core` 和 `alloc`；线程、堆文件、快照和 `SuEdge::Growth` 归到默认开启的 feature `std`。`Heap::numbered` 用调用方给的编号建堆 |
 
 ## 接下来
 

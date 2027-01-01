@@ -67,7 +67,7 @@ fn node<'heap, 's>(s: &'s Scope<'heap, '_>, count: &Count) -> ScopeLocal<'heap, 
 /// Runs `round` again and again and checks after each that a full collection leaves the heap as `round` found it.
 fn returns_to_its_baseline(mut round: impl for<'heap> FnMut(&mut Heap<'heap>, &Count)) {
     let count = Count::default();
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         for i in 0..ROUNDS {
             round(&mut heap, &count);
             heap.shrink();
@@ -193,7 +193,7 @@ fn threads() {
 fn heaps() {
     let count = Count::default();
     for _ in 0..ROUNDS {
-        Heap::new(THREADS, |mut heap| {
+        Heap::numbered(THREADS, 2, |mut heap| {
             let kept = heap.scope(|s| (0..PER_ROUND / 8).map(|_| s.global::<NodeB>(node(s, &count))).collect::<Vec<_>>());
             heap.collect_young();
             assert_eq!(count.alive(), kept.len());
@@ -206,7 +206,7 @@ fn heaps() {
 #[test]
 fn an_object_kept_in_every_round_shows() {
     let count = Count::default();
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 3, |mut heap| {
         let mut kept: Vec<ScopeGlobal<'_, '_, NodeB>> = Vec::new();
         for i in 1..=ROUNDS {
             kept.push(heap.scope(|s| s.global(node(s, &count))));

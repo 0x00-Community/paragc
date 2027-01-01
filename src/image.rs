@@ -4,6 +4,12 @@
 //! objects and the table of handles. Nothing is translated. Where the memory cannot be mapped at the address it had, every edge is rewritten by the difference once.
 //!
 //! What belongs to the process that wrote it is not in the file: roots (but the one given), weak references, logs, and reference counts, which the next full collection makes anew.
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
@@ -13,15 +19,13 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::Arc;
-
-use crossbeam_deque::Worker;
 
 use super::Heap;
 use crate::handle::RootTable;
 use crate::layout::{BLOCK, Block, Header, MAX_EPOCH};
 use crate::mark::{Mode, Round, Tracer};
 use crate::pages::{Pages, RESERVED_BLOCKS};
+use crate::queue::Worker;
 use crate::segment::{Head, Segment, invalid};
 use crate::sweep::Large;
 use crate::sync::SegVec;

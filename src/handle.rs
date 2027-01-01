@@ -8,17 +8,17 @@
 //!
 //! The root table is an append-only array of slots: new roots take a slot inside a scope (reusing freed slots first), and dropping a handle clears its slot and returns the index.
 //! Free slots are compacted into a read-only array only during collection (no mutators), and scopes take them with an atomic cursor, so it is lock free with no ABA.
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
-
-use crossbeam_deque::Injector;
 
 use crate::layout::Header;
+use crate::queue::Injector;
 use crate::sync::{Global, Memory, SegVec, drain};
 use crate::types::TypeInfo;
 use crate::{Scope, Trace};

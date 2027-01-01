@@ -146,7 +146,7 @@ fn what_an_old_slot_holds_lives_after_any_steps() {
                 t.spawn(move || {
                     for case in 0..kinds.pow(STEPS) {
                         let steps: Vec<Step> = (0..STEPS).map(|i| ALL[case / kinds.pow(i) % kinds]).collect();
-                        Heap::new(NonZeroUsize::MIN, |mut heap| {
+                        Heap::numbered(NonZeroUsize::MIN, 1, |mut heap| {
                             heap.set_young_evacuation(mode);
                             let mut h = Keeper::new(&mut heap);
                             for step in age.iter().chain(&steps).chain(&[Step::Young]) {
@@ -167,7 +167,7 @@ fn what_an_old_slot_holds_lives_after_any_steps() {
 fn threads_that_write_one_slot_at_once_lose_nothing() {
     for threads in THREADS {
         for mode in MODES {
-            Heap::new(threads, |mut heap| {
+            Heap::numbered(threads, 2, |mut heap| {
                 heap.set_young_evacuation(mode);
                 let made = AtomicUsize::new(0);
                 let mut h = Keeper::new(&mut heap);

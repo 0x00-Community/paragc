@@ -1,12 +1,15 @@
 //! The types of the objects in a heap: headers hold a number, and this table, one per heap, says what to do with an object of that number in this process.
 //!
 //! A number means the same wherever the heap's memory is read: a saved heap comes with the numbers it uses and the [keys](TypeInfo::key) of their types, by which another process finds its own functions.
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::any::type_name;
 use core::marker::PhantomData;
 use core::mem::needs_drop;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+#[cfg(feature = "std")]
 use std::collections::HashMap;
 
 use crate::Trace;
@@ -117,13 +120,15 @@ impl Description {
 
 /// Types a program knows, for [`Heap::open`](crate::Heap::open). With each come those its edges lead to; only what is behind a [`WordSlot`](crate::WordSlot) or was made something else with
 /// [`ScopeLocal::cast`](crate::ScopeLocal::cast) has to be named.
+#[cfg(feature = "std")]
 #[derive(Default)]
 pub struct TypeSet(HashMap<u64, &'static TypeInfo>);
 
+#[cfg(feature = "std")]
 impl TypeSet {
     #[must_use]
     pub fn with<T: Trace>(mut self) -> Self {
-        let mut found = vec![TypeInfo::of::<T>()];
+        let mut found = alloc::vec![TypeInfo::of::<T>()];
         while let Some(info) = found.pop() {
             let d = info.description();
             if self.0.insert(d.hash, info).is_none() {

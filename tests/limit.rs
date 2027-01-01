@@ -66,7 +66,7 @@ impl Host {
 fn garbage_made_while_no_collection_could_run_is_not_over_the_limit() {
     for size in SIZES {
         for keep in [0, 64] {
-            Heap::new(THREADS, |mut heap| {
+            Heap::numbered(THREADS, 1, |mut heap| {
                 let host = Host::limit(&mut heap);
                 for round in 0..3 {
                     let _kept = heap.scope(|s| make(s, LIMIT / 2 * 3, size, keep));
@@ -81,7 +81,7 @@ fn garbage_made_while_no_collection_could_run_is_not_over_the_limit() {
 #[test]
 fn what_is_alive_past_the_limit_is_over_it() {
     for size in SIZES {
-        Heap::new(THREADS, |mut heap| {
+        Heap::numbered(THREADS, 2, |mut heap| {
             let host = Host::limit(&mut heap);
             let kept = heap.scope(|s| make(s, LIMIT / 2 * 3, size, 1));
             assert!(host.stops(&mut heap), "size {size}: {:?}", heap.su_current());
@@ -99,7 +99,7 @@ fn what_is_alive_past_the_limit_is_over_it() {
 fn the_total_keeps_the_blocks_of_the_last_round() {
     for size in SIZES {
         for shrink in [false, true] {
-            Heap::new(THREADS, |mut heap| {
+            Heap::numbered(THREADS, 3, |mut heap| {
                 heap.scope(|s| make(s, 2 * LIMIT, size, 0));
                 heap.collect();
                 let used = heap.su_current();
@@ -119,7 +119,7 @@ fn the_total_keeps_the_blocks_of_the_last_round() {
 /// measure is right after the first.
 #[test]
 fn live_objects_strewn_over_many_blocks_take_a_second_collection_to_compact() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 4, |mut heap| {
         let kept = heap.scope(|s| make(s, LIMIT, SIZES[0], 512));
         heap.collect();
         let first = heap.su_current();
@@ -133,7 +133,7 @@ fn live_objects_strewn_over_many_blocks_take_a_second_collection_to_compact() {
 
 #[test]
 fn a_collection_does_not_make_the_next_one_due() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 5, |mut heap| {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
         heap.on_collect_needed(move || _ = seen.fetch_add(1, Ordering::Relaxed));
@@ -152,7 +152,7 @@ fn a_collection_does_not_make_the_next_one_due() {
 #[test]
 fn a_heap_that_stays_as_it_is_is_seldom_collected() {
     const ROUNDS: usize = 256;
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 6, |mut heap| {
         let _kept = heap.scope(|s| make(s, LIMIT, SIZES[0], 1));
         heap.collect();
         let collected = (0..ROUNDS).filter(|_| {
@@ -181,7 +181,7 @@ fn buffer<'heap>(heap: &mut Heap<'heap>, bytes: usize) -> Option<ScopeGlobal<'he
 
 #[test]
 fn a_buffer_refused_for_dropped_ones_fits_after_a_collection_and_for_live_ones_does_not() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 7, |mut heap| {
         let mut live: Vec<_> = (0..3).map(|_| buffer(&mut heap, LIMIT / 4).expect("there is room")).collect();
         assert!(buffer(&mut heap, LIMIT / 2).is_none(), "three quarters are taken");
         heap.collect();
@@ -196,7 +196,7 @@ fn a_buffer_refused_for_dropped_ones_fits_after_a_collection_and_for_live_ones_d
 
 #[test]
 fn one_step_far_past_the_limit_is_told_at_once() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 8, |mut heap| {
         let host = Host::limit(&mut heap);
         let charge = heap.charge_external(8 * LIMIT);
         assert!(host.rang.swap(false, Ordering::Relaxed), "bytes charged");

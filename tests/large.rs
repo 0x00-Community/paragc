@@ -19,7 +19,7 @@ brand!(TextB = for<'heap, 'scope> Text);
 
 #[test]
 fn the_infallible_tail_panics_before_taking_anything() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         let (used, large) = (heap.used(), heap.stats().large);
         let panicked = catch_unwind(AssertUnwindSafe(|| heap.scope(|s| _ = s.alloc_tail(Text(1 << 40), 1 << 40, |_| unreachable!("never filled")))));
         assert!(panicked.is_err(), "a 1 TiB object is refused");
@@ -32,7 +32,7 @@ fn the_infallible_tail_panics_before_taking_anything() {
 
 #[test]
 fn a_tail_past_the_largest_object_is_refused_with_an_error() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 2, |mut heap| {
         let (used, large) = (heap.used(), heap.stats().large);
         heap.scope(|s| {
             let past = paragc::MAX_OBJECT;
@@ -52,7 +52,7 @@ fn a_tail_past_the_largest_object_is_refused_with_an_error() {
 
 #[test]
 fn a_large_tail_below_the_largest_object_is_allocated_and_freed() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 3, |mut heap| {
         let used = heap.used();
         heap.scope(|s| {
             let tail = 2 * MIB;
@@ -70,7 +70,7 @@ fn a_large_tail_below_the_largest_object_is_allocated_and_freed() {
 
 #[test]
 fn objects_past_128_mib_are_large_objects_of_their_own() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 4, |mut heap| {
         let used = heap.used();
         let tail = 200 * MIB + 3;
         let kept = heap.scope(|s| {

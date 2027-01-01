@@ -36,7 +36,7 @@ brand!(Bad = for<'heap, 'scope> Root<'heap, 'scope, Leaf>);
 
 #[test]
 fn what_is_behind_a_head_stays_alive() {
-    Heap::new(NonZeroUsize::MIN, |mut heap| {
+    Heap::numbered(NonZeroUsize::MIN, 1, |mut heap| {
         let root = heap.scope(|s| {
             let full = s.alloc(Full { head: Head(3), next: s.alloc(77).into() });
             // SAFETY: a `Full` starts with a `Head`
@@ -65,7 +65,7 @@ fn what_is_behind_a_head_stays_alive() {
 fn a_slot_that_hides_edges_is_found() {
     for young in [false, true] {
         let found = std::panic::catch_unwind(|| {
-            Heap::new(NonZeroUsize::MIN, |mut heap| {
+            Heap::numbered(NonZeroUsize::MIN, 2, |mut heap| {
                 let _root = heap.scope(|s| {
                     let full = s.alloc(Full { head: Head(3), next: s.alloc(77).into() });
                     // SAFETY: it starts with a byte; that its edges are hidden is what is tested

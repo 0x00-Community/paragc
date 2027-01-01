@@ -30,7 +30,7 @@ fn buffer<'heap, 's>(s: &'s paragc::Scope<'heap, '_>, len: usize) -> paragc::Sco
 
 #[test]
 fn charged_bytes_count_in_used_until_the_object_dies() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 1, |mut heap| {
         let base = heap.used();
         let kept: ScopeGlobal<'_, '_, BufferB> = heap.scope(|s| {
             _ = buffer(s, 3 * MIB);
@@ -49,7 +49,7 @@ fn charged_bytes_count_in_used_until_the_object_dies() {
 
 #[test]
 fn charged_bytes_make_a_collection_due() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 2, |mut heap| {
         let asked = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&asked);
         heap.on_collect_needed(move || _ = seen.fetch_add(1, Ordering::Relaxed));
@@ -68,7 +68,7 @@ fn charged_bytes_make_a_collection_due() {
 
 #[test]
 fn surviving_charged_bytes_raise_the_threshold() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 3, |mut heap| {
         let kept: Vec<ScopeGlobal<'_, '_, BufferB>> = heap.scope(|s| (0..16).map(|_| s.global(buffer(s, 8 * MIB))).collect());
         heap.collect();
         assert!(heap.collect_threshold() >= 2 * 128 * MIB, "128 MiB kept outside the heap is live too: {}", heap.collect_threshold());
@@ -84,10 +84,10 @@ fn surviving_charged_bytes_raise_the_threshold() {
 
 #[test]
 fn a_charge_outlives_its_heap_and_knows_its_heap() {
-    let charge = Heap::new(THREADS, |heap| {
+    let charge = Heap::numbered(THREADS, 4, |heap| {
         let charge = heap.charge_external(MIB);
         assert!(heap.is_charged(&charge));
-        Heap::new(THREADS, |other| assert!(!other.is_charged(&charge)));
+        Heap::numbered(THREADS, 5, |other| assert!(!other.is_charged(&charge)));
         charge
     });
     assert_eq!(charge.bytes(), MIB);
@@ -96,7 +96,7 @@ fn a_charge_outlives_its_heap_and_knows_its_heap() {
 
 #[test]
 fn bytes_taken_since_the_last_collection_bound_the_new_garbage() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 6, |mut heap| {
         heap.collect();
         heap.scope(|s| {
             assert!(s.taken_since_collection() < MIB, "little is taken right after a collection: {}", s.taken_since_collection());
@@ -110,7 +110,7 @@ fn bytes_taken_since_the_last_collection_bound_the_new_garbage() {
 
 #[test]
 fn a_scope_sees_the_charged_bytes() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 7, |mut heap| {
         heap.scope(|s| {
             let charge = s.charge_external(3 * MIB);
             assert_eq!(s.external(), 3 * MIB);
@@ -122,7 +122,7 @@ fn a_scope_sees_the_charged_bytes() {
 
 #[test]
 fn a_charge_grows_by_merging_and_shrinks_by_releasing() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 8, |mut heap| {
         let mut charge = heap.scope(|s| s.charge_external(4 * MIB));
         let more = heap.scope(|s| s.charge_external(2 * MIB));
         charge.merge(more);
@@ -139,8 +139,8 @@ fn a_charge_grows_by_merging_and_shrinks_by_releasing() {
 #[test]
 #[should_panic(expected = "charges of two heaps or two kinds cannot be merged")]
 fn charges_of_two_heaps_do_not_merge() {
-    let other = Heap::new(THREADS, |mut heap| heap.scope(|s| s.charge_external(MIB)));
-    Heap::new(THREADS, |mut heap| heap.scope(|s| s.charge_external(MIB).merge(other)));
+    let other = Heap::numbered(THREADS, 9, |mut heap| heap.scope(|s| s.charge_external(MIB)));
+    Heap::numbered(THREADS, 10, |mut heap| heap.scope(|s| s.charge_external(MIB).merge(other)));
 }
 
 /// An object with code outside the heap.
@@ -150,7 +150,7 @@ fn code<'heap, 's>(s: &'s paragc::Scope<'heap, '_>, len: usize) -> paragc::Scope
 
 #[test]
 fn held_bytes_count_in_what_the_heap_takes_but_not_among_the_buffers() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 11, |mut heap| {
         heap.collect();
         let (used, effective) = (heap.used(), heap.effective());
         let kept: ScopeGlobal<'_, '_, BufferB> = heap.scope(|s| {
@@ -172,7 +172,7 @@ fn held_bytes_count_in_what_the_heap_takes_but_not_among_the_buffers() {
 #[test]
 fn held_and_external_bytes_reach_a_level_together() {
     for (held, external, reached) in [(9, 0, true), (0, 9, true), (5, 4, true), (4, 3, false)] {
-        Heap::new(THREADS, |mut heap| {
+        Heap::numbered(THREADS, 12, |mut heap| {
             let calls = Arc::new(AtomicUsize::new(0));
             let seen = Arc::clone(&calls);
             let level = NonZeroUsize::new(8 * MIB / paragc::BYTES_PER_SU).unwrap();
@@ -185,7 +185,7 @@ fn held_and_external_bytes_reach_a_level_together() {
 
 #[test]
 fn held_bytes_make_a_collection_due_and_raise_the_threshold_when_they_survive() {
-    Heap::new(THREADS, |mut heap| {
+    Heap::numbered(THREADS, 13, |mut heap| {
         for _ in 0..64 {
             heap.scope(|s| _ = code(s, 4 * MIB));
             heap.collect_if_needed();
@@ -201,7 +201,7 @@ fn held_bytes_make_a_collection_due_and_raise_the_threshold_when_they_survive() 
 /// Memory made where the heap is not at hand, as on another thread.
 #[test]
 fn a_charge_grows_without_the_heap() {
-    Heap::new(THREADS, |heap| {
+    Heap::numbered(THREADS, 14, |heap| {
         let base = heap.effective();
         for held in [true, false] {
             let (mut charge, external) = if held { (heap.charge_held(MIB), 0) } else { (heap.charge_external(MIB), 3 * MIB) };
@@ -219,5 +219,5 @@ fn a_charge_grows_without_the_heap() {
 #[test]
 #[should_panic(expected = "charges of two heaps or two kinds cannot be merged")]
 fn a_held_and_an_external_charge_do_not_merge() {
-    Heap::new(THREADS, |heap| heap.charge_held(MIB).merge(heap.charge_external(MIB)));
+    Heap::numbered(THREADS, 15, |heap| heap.charge_held(MIB).merge(heap.charge_external(MIB)));
 }
