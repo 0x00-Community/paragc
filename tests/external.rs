@@ -198,6 +198,21 @@ fn held_bytes_make_a_collection_due_and_raise_the_threshold_when_they_survive() 
     });
 }
 
+#[test]
+fn held_and_external_bytes_are_told_apart() {
+    Heap::numbered(THREADS, 16, |mut heap| {
+        let held = heap.charge_held(3 * MIB);
+        let _external = heap.charge_external(MIB);
+        assert_eq!((heap.held(), heap.external()), (3 * MIB, MIB));
+        assert_eq!((heap.stats().held, heap.stats().external), (3 * MIB, MIB));
+        heap.scope(|s| {
+            assert_eq!(s.held(), 3 * MIB);
+            drop(held);
+            assert_eq!(s.held(), 0);
+        });
+    });
+}
+
 /// Memory made where the heap is not at hand, as on another thread.
 #[test]
 fn a_charge_grows_without_the_heap() {

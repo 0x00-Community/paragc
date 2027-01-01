@@ -77,7 +77,7 @@ charge of the same heap into it and `ExternalCharge::release` gives part of it b
 where the heap is not at hand; those bytes count at once but bring no collection closer.
 
 `charge_held` is the same for bytes that are not the program's own buffers, such as compiled code and source text. Only
-`Heap::external` leaves them out, so a host can give buffers a budget of their own.
+`Heap::external` leaves them out, so a host can give buffers a budget of their own; `Heap::held` tells how many they are.
 
 `Heap::is_charged` tells whether a charge counts against this heap, for
 memory that moves between heaps.

@@ -151,9 +151,13 @@ impl Footprint {
         self.external.load(Ordering::Relaxed)
     }
 
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
     /// Bytes charged outside the heap, both kinds.
     pub fn outside(&self) -> usize {
-        self.external() + self.held.load(Ordering::Relaxed)
+        self.external() + self.held()
     }
 
     pub fn charge_external(&self, bytes: usize) -> ExternalCharge {
