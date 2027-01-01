@@ -41,8 +41,8 @@ Which one to use:
 
 ## Hooks
 
-`Heap::watch_su(watch, trigger, &levels, hook)` puts a hook in the heap's function table (a
-[functable](https://crates.io/crates/functable) `FnTable`) under `watch`, a number the host picks. Any number of hooks can be
+`Heap::watch_su(watch, trigger, &levels, hook)` puts a hook in the heap's list
+under `watch`, a number the host picks. Any number of hooks can be
 set; setting one under a number in use replaces it. A trigger names the measure and the change to wait for, and `levels` says at how many units, one or several:
 
 ```rust

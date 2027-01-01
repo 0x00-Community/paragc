@@ -8,15 +8,13 @@
 //! Allocation buffers gather the bytes they cut and hand them over when they take a block and when their scope ends, so allocating an object costs nothing more.
 //! What other threads' open scopes cut from their current holes is therefore missing from the effective measure, at most two blocks each.
 //!
-//! Hooks sit in a function table ([`FnTable`]) under a number the host picks. Usage is looked at when a block is taken, a large object made, bytes charged and a sweep
-//! finished; a table without hooks costs one length check there.
+//! Hooks sit in a list, each under a number the host picks. Usage is looked at when a block is taken, a large object made, bytes charged and a sweep
+//! finished; without hooks that costs one length check there.
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
-
-use functable::FnTable;
 
 use crate::layout::BLOCK;
 
@@ -338,8 +336,8 @@ impl Watch<'_> {
 #[derive(Default)]
 pub struct StorageUnits<'heap> {
     footprint: Footprint,
-    /// None where a hook was taken away: the table keeps its numbers
-    watches: FnTable<u32, Option<Watch<'heap>>>,
+    /// By number, in the order they were set
+    watches: Vec<(u32, Watch<'heap>)>,
 }
 
 impl<'heap> StorageUnits<'heap> {
@@ -358,19 +356,20 @@ impl<'heap> StorageUnits<'heap> {
                 level
             })
             .collect();
-        self.watches.insert(watch, Some(entry));
+        match self.watches.iter_mut().find(|(number, _)| *number == watch) {
+            Some((_, there)) => *there = entry,
+            None => self.watches.push((watch, entry)),
+        }
     }
 
     /// Take the hook under `watch` away and drop it; false when there is none.
     pub fn unwatch(&mut self, watch: u32) -> bool {
-        let mut found = false;
-        self.watches.update(&watch, |entry| found = entry.take().is_some());
-        found
+        self.watches.iter().position(|(number, _)| *number == watch).map(|i| self.watches.remove(i)).is_some()
     }
 
     /// Move one level of the hook under `watch`, or turn it off; false when there is no such hook or level.
     pub fn set_level(&self, watch: u32, level: usize, su: Option<NonZeroUsize>, blocks: usize) -> bool {
-        let Some(Some(entry)) = self.watches.get(&watch) else { return false };
+        let Some((_, entry)) = self.watches.iter().find(|(number, _)| *number == watch) else { return false };
         let level = entry.levels.get(level);
         if let Some(level) = level {
             level.set(su, entry.measured(self.footprint.usage(blocks)));
@@ -384,8 +383,7 @@ impl<'heap> StorageUnits<'heap> {
             return;
         }
         let usage = self.footprint.usage(blocks);
-        for (_, &watch, entry) in self.watches.iter() {
-            let Some(entry) = entry else { continue };
+        for &(watch, ref entry) in &self.watches {
             let used = entry.measured(usage);
             for (level, at) in entry.levels.iter().enumerate() {
                 if let Some(su) = at.sees(used) {

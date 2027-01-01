@@ -38,7 +38,7 @@ scope 结束时才上报切出的字节。`Scope::su_current` 会先上报自己
 
 ## 钩子
 
-`Heap::watch_su(编号, 触发条件, &阈值, 钩子)` 把钩子放进堆的函数表（[functable](https://crates.io/crates/functable) 的 `FnTable`），编号由宿主定。
+`Heap::watch_su(编号, 触发条件, &阈值, 钩子)` 把钩子放进堆的列表，编号由宿主定。
 钩子数量不限，用已有的编号再设一次就是替换。触发条件写明看哪个量、等哪种变化；阈值以单元计，可以给一个，也可以给多个：
 
 ```rust
