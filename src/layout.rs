@@ -539,7 +539,7 @@ impl Block {
     /// Allocating there later faults pages in again (zeroed; allocation does not rely on contents). Linux only (not under Miri).
     /// SAFETY (caller): nothing in the free lines is still needed (dead objects are finalized) and no mutator uses this block.
     pub unsafe fn discard_free_lines(self, epoch: u32, pages: &Pages) {
-        #[cfg(all(target_os = "linux", not(miri)))]
+        #[cfg(all(mapped, target_os = "linux", not(miri)))]
         {
             /// Lines per page
             const PER_PAGE: usize = PAGE / LINE;
@@ -554,7 +554,7 @@ impl Block {
                 from = end;
             }
         }
-        #[cfg(not(all(target_os = "linux", not(miri))))]
+        #[cfg(not(all(mapped, target_os = "linux", not(miri))))]
         let _ = (self, epoch, pages);
     }
 
@@ -665,5 +665,5 @@ impl Block {
 }
 
 /// Page size: free lines are given back by whole pages
-#[cfg(target_os = "linux")]
+#[cfg(all(mapped, target_os = "linux", not(miri)))]
 pub const PAGE: usize = 4096;
